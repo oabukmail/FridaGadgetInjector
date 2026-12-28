@@ -1,0 +1,9 @@
+/target
+*.log
+*.idsig
+.frida-inject.*
+frida-debug.keystore
+.idea/
+*.iml
+__pycache__/
+*.pyc
