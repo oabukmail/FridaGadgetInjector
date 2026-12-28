@@ -1,6 +1,6 @@
 # Frida APK Injector
 
-Interactive and CLI-scriptable Bash tool ([`frida_apk_injector.sh`](frida_apk_injector.sh), v2.0.0) that injects [Frida Gadget](https://frida.re/docs/gadget/) into Android APKs and split APK bundles (`.apk`, `.xapk`, `.apks`, `.apkm`, `.zip`), rebuilds, zipaligns, signs, verifies, and optionally deploys them to a connected device over `adb`.
+Interactive and CLI-scriptable Bash tool ([`frida_apk_injector.sh`](frida_apk_injector.sh), v2.1.0) that injects [Frida Gadget](https://frida.re/docs/gadget/) into Android APKs, split APK bundles (`.apk`, `.xapk`, `.apks`, `.apkm`, `.zip`), and Android App Bundles (`.aab` via `bundletool`), rebuilds, zipaligns (auto 16 KB page alignment on build-tools 35+), signs, verifies, and optionally pulls from / deploys to a connected device over `adb`.
 
 ## Requirements
 
@@ -10,13 +10,14 @@ Interactive and CLI-scriptable Bash tool ([`frida_apk_injector.sh`](frida_apk_in
 - Android SDK build-tools: `zipalign` and `apksigner` (located via `PATH`, `$ANDROID_HOME`, `$ANDROID_SDK_ROOT`, `~/Android/Sdk`, `/opt/android-sdk`, or `/usr/lib/android-sdk`)
 
 ### Optional
-- `readelf` or `file` — automatic ABI detection for local Gadget `.so` files (falls back to an interactive prompt if absent)
-- `patchelf` — required for `--target elf` (ELF `DT_NEEDED` injection)
+- `readelf` or `file` — optional fallback for ABI detection (built-in pure-Python ELF header parser handles ABI, `DT_NEEDED`, and `PT_LOAD` `p_align` checks automatically)
+- `patchelf` or Python `lief` — required for `--target elf` (ELF `DT_NEEDED` injection; `--elf-backend auto|patchelf|lief` verifies `PT_LOAD` page alignment post-patch)
+- `bundletool` — required for `.aab` inputs (`--bundletool PATH`, `PATH`, `$PWD`, or cache)
 - `node` — runs `node --check` on the combined JavaScript payload before rebuilding in script mode
-- `adb` — required for `--adb` device handoff (uninstall, install, launch, port forwarding)
+- `adb` — required for `--from-device` pulling and `--adb` device handoff (uninstall, install, launch, port forwarding)
 - `frida` / `frida-portal` — for attaching to `listen` or `connect` gadgets (interactive `adb` handoff can launch `frida` directly)
 
-> **Automatic downloads & caching:** If not already present in the current directory or cache (`~/.cache/frida-injector`, override with `FRIDA_INJECTOR_CACHE`), the script automatically downloads the latest `apktool_*.jar` from Bitbucket (`iBotPeaches/apktool/downloads`) and the requested Frida Gadget `.so.xz` binaries from GitHub (`frida/frida/releases`) for each target ABI. A distro-installed `apktool` in `PATH` is intentionally skipped because it is often outdated.
+> **Automatic downloads, integrity verification & caching:** If not already present in the current directory or cache (`~/.cache/frida-injector`, override with `FRIDA_INJECTOR_CACHE`), the script automatically downloads `apktool_*.jar` from Bitbucket (`iBotPeaches/apktool/downloads`) and the requested Frida Gadget `.so.xz` binaries from GitHub (`frida/frida/releases`) for each target ABI. Downloads verify GitHub release SHA-256 `digest`s when supplied, JAR/`xz` integrity, and optional `--apktool-sha256` / `--gadget-sha256` pins. Pass `--offline` to require local/cached artifacts only, and `--apktool-version VER` to pin `apktool`. A distro-installed `apktool` in `PATH` is intentionally skipped because it is often outdated.
 
 ## Quick Start
 
@@ -39,19 +40,26 @@ KS_PASS='secret' ./frida_apk_injector.sh app.apk -y \
   --mode script --scripts bypass.js \
   --ks my.keystore --ks-pass env:KS_PASS
 
-# Stealth rename + ContentProvider injection + arm64-v8a only + compressed gadget
+# Stealth defaults + ContentProvider injection + arm64-v8a only + compressed gadget
 ./frida_apk_injector.sh app.apk \
-  --lib-name libcore-helper.so --target provider \
+  --stealth --target provider \
   --abis arm64-v8a --compress gadget
+
+# Fast no-apktool ELF DT_NEEDED injection (direct ZIP + binary AXML extractNativeLibs patch)
+./frida_apk_injector.sh app.xapk \
+  --target elf --fast-elf --elf-target libflutter.so
+
+# Pull base + splits from device, configure live-reload script-directory mode, reinstall
+./frida_apk_injector.sh --from-device com.example.app -y \
+  --script-dir /data/local/tmp/frida-scripts --on-change reload --adb
+
+# Offline mode using cached/local artifacts and explicit 16 KB page alignment
+./frida_apk_injector.sh app.apk -y --offline --page-align 16 --apktool-version 2.11.1
 
 # Batch inject multiple APKs in listen mode with a random high port
 ./frida_apk_injector.sh --apk a.apk --apk b.apk -y \
   --mode listen --port auto \
   --ks debug.keystore --ks-pass android
-
-# ELF DT_NEEDED injection into libflutter.so (no loadLibrary string in DEX) + user CA trust
-./frida_apk_injector.sh app.apk \
-  --target elf --elf-target libflutter.so --user-ca
 
 # Built-in SSL unpinning + original-signature bypass + adb handoff
 ./frida_apk_injector.sh app.apk -y \
@@ -77,6 +85,9 @@ Supports two Frida Gadget interaction types:
   frida -H <host>:27042 -n Gadget -l your_script.js
   ```
 
+- **Script-directory / live-reload mode (`--interaction script-dir` / `--script-dir PATH`):** Configures Gadget with `"type": "script-directory"` and optional `--on-change reload|ignore` so you can `adb push` updated scripts to the device without rebuilding or re-signing the APK.
+- **`--on-change reload|ignore` in script mode:** Also supported on `"type": "script"` configs.
+
 ### 2. Script Mode (`--mode script`)
 
 Embeds one or more JavaScript payloads as `<lib-base>.script.so` and configures Gadget with `"interaction": { "type": "script", "path": "<lib-base>.script.so" }` so they execute automatically on launch.
@@ -99,11 +110,18 @@ Available in script mode (added in order before any `--scripts`):
 | `ssl` | Hooks Android Conscrypt `TrustManagerImpl`, `sun.security.ssl.X509TrustManagerImpl`, OkHttp3 `CertificatePinner`, and `SSLContext.init()` (injecting a trust-all `X509TrustManager`), plus best-effort native BoringSSL hooks (`SSL_get_verify_result`, `X509_verify_cert`) for apps such as Flutter/Dart. |
 | `sig` | Extracts each target APK's **original** signing certificate (APK Signature Scheme v2/v3/v3.1) and embeds it per APK, hooking `SigningInfo`, `PackageManager.getPackageInfo`, and `PackageManager.getPackageArchiveInfo` to return the original certificate after re-signing. |
 
-### Stealth / Custom Library Renaming (`--lib-name`)
+### Stealth / Custom Naming (`--stealth`, `--lib-name`, `--class-name`, `--provider-name`, `--authority`, `--nsc-name`)
 
-By default the Gadget is named `libfrida-gadget.so`. Passing `--lib-name libcore-helper.so` (or `core-helper`, normalized automatically to `lib[A-Za-z0-9_-]+.so`):
-- Renames the Gadget binary to `libcore-helper.so`, its config to `libcore-helper.config.so`, and its embedded script to `libcore-helper.script.so`.
-- Updates `System.loadLibrary("core-helper")` in smali, or adds `DT_NEEDED` `libcore-helper.so` in ELF mode.
+By default the Gadget is named `libfrida-gadget.so` and generated classes/resources use `FridaApplication`, `FridaProvider`, `<pkg>.fridainject`, and `frida_network_security_config`. Passing `--stealth` switches all defaults to harmless names (`libcore-runtime.so`, `CoreAppDelegate`, `CoreInitProvider`, `<pkg>.coreinit`, `network_sec_cfg`) unless overridden individually:
+- `--lib-name libcore-helper.so` (or `core-helper`, normalized to `lib[A-Za-z0-9_-]+.so`): renames Gadget, `.config.so`, `.script.so`, `System.loadLibrary(...)`, and `DT_NEEDED`.
+- `--class-name NAME`: wrapper `Application` class name.
+- `--provider-name NAME` / `--authority NAME`: `ContentProvider` class name and authority.
+- `--nsc-name NAME`: `res/xml/<name>.xml` resource name when creating a new network security config (existing app NSC files are merged in place to preserve domain rules).
+
+### Resilience & Fast-Path Options
+- **`apktool` XML & multidex hardening:** `AndroidManifest.xml` is parsed with `xml.etree.ElementTree` (preserving namespaces, multiline tags, and custom attribute ordering). Generated classes are written to a new `smali_classesN/` directory by default to avoid 65K DEX method-limit overflow (`--same-dex` reverts to `smali/`). Wrapping a `final` `Application` subclass automatically strips the `final` modifier.
+- **`--fast-elf` (no-`apktool` path):** For `--target elf` without manifest flag edits, patches `android:extractNativeLibs="true"` directly in binary AXML, rewrites the APK/split ZIP directly, patches `DT_NEEDED`, and verifies `PT_LOAD` alignment — skipping `apktool` entirely (falls back to `apktool` if needed).
+- **`--no-res` / `--use-aapt2`:** Passes `-r` to `apktool d` (supported for `--target elf` and `--target launcher` via binary AXML patching) or `--use-aapt2` to `apktool b`.
 
 ## Injection Targets (`--target`)
 
@@ -128,22 +146,22 @@ Re-running the injector on an already-patched APK cleans up previous injections 
 
 ## Split Bundles, ABIs & Compression
 
-### Split APK Bundles (`.xapk`, `.apks`, `.apkm`, `.zip`)
-- Extracts the bundle and automatically identifies the base APK (`base.apk`, a single non-`.config.` APK, or the largest `.apk`).
-- Injects, rebuilds, zipaligns, and signs the base APK.
-- Re-signs all remaining split APKs with the same keystore and repacks them into a bundle preserving the original extension (`<name>-frida-<mode>.<ext>`).
+### Split APK Bundles (`.xapk`, `.apks`, `.apkm`, `.zip`) & `.aab`
+- For `.aab` inputs, converts to `.apks` via `bundletool build-apks` (`--bundletool PATH`, `PATH`, `$PWD`, or cache).
+- Extracts the bundle, identifies `base.apk`, and scans **all** splits plus `base.apk` for `lib/<abi>/*.so`.
+- When native libraries live inside an ABI split (e.g. `split_config.arm64_v8a.apk`), injects the Gadget/config/script and applies `DT_NEEDED` ELF patching directly inside that owning split APK (preserving compression rules, zipaligning modified splits, and removing stale signatures/gadgets).
+- Re-signs `base.apk` and all split APKs with the same keystore and repacks them into a bundle preserving the original extension (`.aab` outputs `.apks`).
 
 ### ABI Detection & Filtering (`--abis`)
-- Inspects `lib/<abi>/` inside the APK (or bundle base APK) for supported ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
-- Defaults to `arm64-v8a` if the APK contains no native libraries.
+- Inspects `lib/<abi>/` across the APK, **all** splits in a bundle, or `base/lib/<abi>/` in `.aab` for: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
+- Defaults to `arm64-v8a` if no native libraries exist anywhere in the APK/bundle.
 - Use `--abis arm64-v8a` (or a comma-separated list) to inject only a subset of ABIs.
 - When using a local single-ABI Gadget (`--gadget` or selected from `$PWD`), only the matching ABI is injected (with an interactive confirmation or fallback if the APK doesn't already ship that ABI).
 
-### Native Library Compression (`--compress`)
-Controls `apktool.yml`'s `doNotCompress` list:
-- `none` *(default)* — leaves `doNotCompress` untouched (native `.so` files stay stored/uncompressed).
-- `gadget` — keeps all other `.so` files uncompressed while letting the Gadget `.so` be deflated to save space.
-- `all` — removes `.so` entries from `doNotCompress` so all native libraries are compressed.
+### Native Library Compression (`--compress`) & 16 KB Page Alignment (`--page-align`)
+- `--compress none` *(default)* keeps native `.so` files stored/uncompressed; `gadget` deflates only the Gadget `.so`; `all` deflates all `.so` files.
+- `--page-align auto` *(default)* uses `zipalign -P 16 -f 4` on build-tools 35+ for Android 15/16 16 KB page-size compatibility (falls back to `-p -f 4` on older build-tools). Override with `--page-align 16` or `--page-align 4`.
+- Post-patch ELF `PT_LOAD` `p_align` congruency is verified automatically (with `--elf-backend auto` retrying via Python `lief` if `patchelf` degrades alignment and `lief` is installed).
 
 ## Manifest Patching & Pentest Flags
 
@@ -151,7 +169,7 @@ Controls `apktool.yml`'s `doNotCompress` list:
 - **Opt-in pentest flags** (CLI flags or Advanced menu option `4`):
   - `--debuggable` — sets `android:debuggable="true"`.
   - `--cleartext` — sets `android:usesCleartextTraffic="true"`.
-  - `--user-ca` — writes `res/xml/frida_network_security_config.xml` trusting both `system` and `user` certificates (with `cleartextTrafficPermitted="true"`) and sets `android:networkSecurityConfig="@xml/frida_network_security_config"`.
+  - `--user-ca` — merges `<certificates src="user" />` (and `system`, `cleartextTrafficPermitted="true"`) into any existing `networkSecurityConfig` XML (preserving `<domain-config>` rules), or creates `res/xml/<nsc-name>.xml` (`frida_network_security_config` by default, `network_sec_cfg` under `--stealth`).
 
 ## Signing, Preflight & Verification
 
@@ -202,12 +220,22 @@ Enable via `--adb` (or Advanced menu option `5`; disable with `--no-adb`; pick a
 
 | Flag | Description |
 | --- | --- |
-| `--apk FILE` | APK or split bundle (`.xapk`/`.apks`/`.apkm`/`.zip`) to inject; repeatable for batch mode (positional args also accepted). |
+| `--apk FILE` | APK, split bundle (`.xapk`/`.apks`/`.apkm`/`.zip`), or `.aab` to inject; repeatable for batch mode (positional args also accepted). |
+| `--from-device PKG` | Pull installed base + split APKs for `PKG` from a connected `adb` device and inject them. |
 | `--target LIST` | `launcher` (default), `application`, `provider`, `both`, `auto`, `elf`, or comma-separated Java targets (e.g. `launcher,provider`). |
 | `--elf-target LIB` | Native `.so` to patch with `DT_NEEDED` when `--target elf` (default: `libflutter.so` if present, else first `.so`). |
-| `--lib-name NAME` | Gadget library name (default: `libfrida-gadget.so`). |
+| `--elf-backend MODE` | `auto` (default), `patchelf`, or `lief` (with post-patch `PT_LOAD` alignment verification). |
+| `--fast-elf` | Skip `apktool` for `--target elf` via direct ZIP + binary AXML `extractNativeLibs` patch. |
+| `--stealth` | Switch default lib, wrapper class, provider class, authority, and NSC name to harmless defaults. |
+| `--lib-name NAME` | Gadget library name (default: `libfrida-gadget.so`; `libcore-runtime.so` under `--stealth`). |
+| `--class-name NAME` | Wrapper `Application` simple class name. |
+| `--provider-name NAME` | `ContentProvider` simple class name. |
+| `--authority NAME` | `ContentProvider` authority. |
+| `--nsc-name NAME` | `network_security_config` resource name. |
 | `--mode MODE` | `listen` (default; aliases `normal`, `n`) or `script` (alias `s`). |
-| `--interaction TYPE` | `listen` (default) or `connect` (connect-back). |
+| `--interaction TYPE` | `listen` (default), `connect`, or `script-dir` (`script-directory`). |
+| `--script-dir PATH` | Remote directory for `--interaction script-dir` (live reload via `adb push`). |
+| `--on-change MODE` | `reload` or `ignore` for `script` / `script-directory` configs. |
 | `--bind ADDR` | Listen bind address (default: `127.0.0.1`). |
 | `--port N\|auto` | Listen port (default: `27043`; `auto` picks a random high port). |
 | `--on-load wait\|resume` | Gadget `on_load` behavior (default: `wait`). |
@@ -217,8 +245,17 @@ Enable via `--adb` (or Advanced menu option `5`; disable with `--no-adb`; pick a
 | `--builtin LIST` | Comma-separated built-in scripts for script mode: `generic`, `ssl`, `sig` (prepended before `--scripts`). |
 | `--gadget FILE` | Use a specific local Frida Gadget `.so` (single ABI). |
 | `--frida-version VER` | Pin Frida Gadget version to download instead of latest GitHub release. |
-| `--abis LIST` | Comma-separated ABI subset to inject (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`; default: all APK ABIs). |
+| `--gadget-sha256 HEX` | Pin expected SHA-256 for downloaded Gadget `.so.xz` / `.so`. |
+| `--apktool-version VER` | Pin `apktool_VER.jar` version. |
+| `--apktool-sha256 HEX` | Pin expected SHA-256 for downloaded `apktool` JAR. |
+| `--bundletool PATH` | Path to `bundletool` JAR or wrapper (for `.aab` inputs). |
+| `--offline` | Disable all network access; require local/cached `apktool` and Gadget files. |
+| `--abis LIST` | Comma-separated ABI subset to inject (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`; default: all APK/bundle ABIs). |
 | `--compress MODE` | Native `.so` compression: `none` (default), `gadget`, or `all`. |
+| `--page-align 4\|16\|auto` | `zipalign` page alignment for `.so` files (`auto` uses `-P 16` on build-tools 35+, else `-p`). |
+| `--no-res` | Pass `-r` to `apktool d` (supported with `elf` and `launcher` targets via binary AXML patch). |
+| `--use-aapt2` | Pass `--use-aapt2` to `apktool b`. |
+| `--same-dex` | Write generated classes to `smali/` instead of a new `smali_classesN/`. |
 | `--ks FILE` | Signing keystore (`.keystore`, `.jks`, `.p12`). |
 | `--ks-pass PASS\|env:VAR` | Keystore password (`env:VAR` recommended). |
 | `--alias NAME` | Key alias inside the keystore. |
@@ -226,7 +263,7 @@ Enable via `--adb` (or Advanced menu option `5`; disable with `--no-adb`; pick a
 | `--out PATH` | Output file path (single APK) or directory (batch). |
 | `--debuggable` | Set `android:debuggable="true"`. |
 | `--cleartext` | Set `android:usesCleartextTraffic="true"`. |
-| `--user-ca` | Add `networkSecurityConfig` trusting user-installed CAs. |
+| `--user-ca` | Add or merge `networkSecurityConfig` trusting user-installed CAs. |
 | `--adb` / `--no-adb` | Enable or disable `adb` device handoff. |
 | `--serial SERIAL` | Target `adb` device serial (for multi-device setups). |
 | `-y`, `--yes` | Non-interactive mode using defaults (auto-generates debug keystore if `--ks` omitted). |
@@ -235,8 +272,23 @@ Enable via `--adb` (or Advanced menu option `5`; disable with `--no-adb`; pick a
 | `--log FILE` / `--no-log` | Set custom run log path or disable logging. |
 | `--profile FILE` | Load settings from a JSON profile. |
 | `--save-profile FILE` | Save resolved settings to a JSON profile (passwords excluded). |
+| `--dump-helpers DIR` | Write embedded Python helper scripts to `DIR` and exit (used by unit tests). |
 | `-h`, `--help` | Show CLI usage help. |
-| `--version` | Show script version (`2.0.0`). |
+| `--version` | Show script version (`2.1.0`). |
+
+## Testing & CI
+
+```bash
+bash -n frida_apk_injector.sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+bash tests/smoke_test.sh
+```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `bash -n`, `shellcheck -S error`, the Python helper unit tests, and the CLI smoke test on pushes and pull requests.
+
+## Rust Port
+
+A standalone Rust port is located at `/home/osama/RustroverProjects/FridaGadgetInjector` (ready to open in RustRover IDE).
 
 ### Environment Variables
 

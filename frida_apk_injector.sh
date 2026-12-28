@@ -80,7 +80,7 @@
 # =============================================================================
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "$PWD")"
 
 # ---------------------------------------------------------------- ui helpers
@@ -130,33 +130,46 @@ read_secret() {
 
 usage() {
     cat <<'EOF'
-Frida APK Injector v2.0.0 - inject Frida Gadget into an Android APK, rebuild, align, sign.
+Frida APK Injector v2.1.0 - inject Frida Gadget into an Android APK, rebuild, align, sign.
 
 Usage: frida_apk_injector.sh [options] [app.apk ...]
 
-Run without arguments for the fully interactive flow (same questions as v1, plus an
-"Advanced options" menu where every v2 feature is optional - press Enter to continue
-with the defaults). Every option below can also be set on the command line.
+Run without arguments for the fully interactive flow (plus an "Advanced options" menu
+where every feature is optional - press Enter to continue with the defaults). Every
+option below can also be set on the command line.
 
 Target selection
-  --apk FILE               APK (or .xapk/.apks/.apkm/.zip split bundle) to inject;
-                           repeatable for batch processing
+  --apk FILE               APK, split bundle (.xapk/.apks/.apkm/.zip), or .aab (needs
+                           bundletool) to inject; repeatable for batch processing
+  --from-device PKG        Pull PKG (base + splits) from a connected adb device and patch it
   --target LIST            launcher (default) | application | provider | both | auto | elf
                            both = wrapper Application + ContentProvider
                            auto = launcher if present, else application
                            Comma-separated Java targets are allowed (e.g. launcher,provider)
   --elf-target LIB         Native library to patch with DT_NEEDED when --target elf
                            (default: auto - libflutter.so if present, else first .so)
+  --elf-backend MODE       ELF DT_NEEDED backend: auto (default) | patchelf | lief
+  --fast-elf               Skip apktool for --target elf (direct ZIP + binary AXML
+                           extractNativeLibs patch; falls back to apktool if needed)
 
 Stealth / gadget configuration
+  --stealth                Use harmless defaults for lib, wrapper class, provider class,
+                           authority, and network_security_config resource name
   --lib-name NAME          Gadget library name (default libfrida-gadget.so; e.g. libcore-helper.so)
+  --class-name NAME        Wrapper Application simple class name (default FridaApplication)
+  --provider-name NAME     ContentProvider simple class name (default FridaProvider)
+  --authority NAME         ContentProvider authority (default <pkg>.fridainject)
+  --nsc-name NAME          network_security_config XML resource name
+                           (default frida_network_security_config)
   --mode MODE              listen (default) | script
-  --interaction TYPE       listen (default) | connect  (connect-back)
+  --interaction TYPE       listen (default) | connect | script-dir
   --bind ADDR              Listen address (default 127.0.0.1; 0.0.0.0 = all interfaces)
   --port N|auto            Listen port (default 27043; auto = random high port)
   --on-load wait|resume    Gadget on_load (default wait)
   --connect-host HOST      Host the gadget connects back to (--interaction connect)
   --connect-port N         Port for connect-back (default 27042)
+  --script-dir PATH        Remote directory for --interaction script-dir (live reload)
+  --on-change MODE         Script reload behavior: reload | ignore (script / script-dir)
   --scripts a.js,b.js      Scripts to embed in script mode (order kept, deduped by SHA-256)
   --builtin LIST           Built-in scripts for script mode, comma-separated:
                            generic = generic_root_frida_bypass.js (root/Frida bypass)
@@ -165,10 +178,21 @@ Stealth / gadget configuration
                            Added before --scripts in the given order
   --gadget FILE            Use this local Frida Gadget .so (single ABI)
   --frida-version VER      Download this Frida Gadget version instead of latest
+  --gadget-sha256 HEX      Verify downloaded Frida Gadget .so.xz/.so SHA-256
+  --apktool-version VER    Pin apktool version (looks in $PWD/cache, or downloads from Bitbucket)
+  --apktool-sha256 HEX     Verify downloaded apktool JAR SHA-256
+  --bundletool PATH        Path to bundletool JAR or wrapper (for .aab inputs)
+  --offline                Never access the network; require local/cached apktool and gadgets
 
 Size / compatibility
-  --abis LIST              ABIs to inject, comma-separated (default: all ABIs in the APK)
+  --abis LIST              ABIs to inject, comma-separated (default: all ABIs in APK/splits)
   --compress MODE          none (default, all stored) | gadget | all  (.so compression)
+  --page-align 4|16|auto   zipalign page alignment for .so files (default: auto -> 16 KB if
+                           build-tools supports -P 16, else 4 KB)
+  --no-res                 Pass -r to apktool decode (skips resource decoding; useful for
+                           obfuscated APKs when manifest XML edits are not needed)
+  --use-aapt2              Pass --use-aapt2 to apktool build
+  --same-dex               Place generated classes in smali/ instead of a new smali_classesN/
 
 Signing
   --ks FILE                Keystore (.keystore/.jks/.p12)
@@ -180,7 +204,7 @@ Signing
 Pentest flags (opt-in)
   --debuggable             Set android:debuggable="true"
   --cleartext              Set android:usesCleartextTraffic="true"
-  --user-ca                Add networkSecurityConfig trusting user CAs
+  --user-ca                Add or merge networkSecurityConfig trusting user CAs
 
 Automation / handoff
   --adb                    Hand the result to a connected device: uninstall when the
@@ -196,6 +220,7 @@ Automation / handoff
   --no-log                 Disable the run log
   --profile FILE           Load settings from a JSON profile
   --save-profile FILE      Save the resolved settings to a JSON profile (no passwords)
+  --dump-helpers DIR       Write embedded Python helper scripts to DIR and exit
   -h, --help               Show this help
   --version                Show the version
 
@@ -203,11 +228,11 @@ Examples
   ./frida_apk_injector.sh
   ./frida_apk_injector.sh app.apk -y --mode script --scripts bypass.js \
       --ks my.keystore --ks-pass env:KS_PASS
-  ./frida_apk_injector.sh app.apk --lib-name libcore-helper.so --target provider \
+  ./frida_apk_injector.sh app.apk --stealth --target provider \
       --abis arm64-v8a --compress gadget
-  ./frida_apk_injector.sh --apk a.apk --apk b.apk -y --mode listen --port auto \
-      --ks debug.keystore --ks-pass android
-  ./frida_apk_injector.sh app.apk --target elf --elf-target libflutter.so --user-ca
+  ./frida_apk_injector.sh app.apk --target elf --fast-elf --elf-target libflutter.so
+  ./frida_apk_injector.sh app.xapk --target elf --user-ca
+  ./frida_apk_injector.sh --from-device com.example.app -y --script-dir /data/local/tmp/scripts --adb
 EOF
 }
 
@@ -230,26 +255,56 @@ OUTPUTS=()             # final outputs of this run
 BUNDLE_SPLITS_REL=()   # feeds for split bundle handling
 declare -A GADGET_BY_ABI=()   # abi -> downloaded gadget path
 declare -A GADGET_FOR_ABI=()  # abi -> gadget path for current APK
+declare -A GADGET_ASSET_SHA256=() # abi -> sha256 from GitHub release API
+declare -A BUNDLE_ABI_OWNER=()    # abi -> split rel path (or "base")
+declare -A MODIFIED_SPLITS=()     # split rel path -> "1"
+declare -A SPLIT_STAGED_FILES=()  # split rel path -> staging dir
 
 MODE=""                # listen | script
-INTERACTION="listen"   # listen | connect
+INTERACTION="listen"   # listen | connect | script-directory
 BIND_ADDR="127.0.0.1"
 PORT=""                # numeric | auto | empty (=27043)
 PORT_FINAL=""          # resolved numeric port
 ON_LOAD="wait"
 CONNECT_HOST=""
 CONNECT_PORT="27042"
+SCRIPT_DIR_REMOTE=""
+ON_CHANGE=""           # "" | reload | ignore
 
 LIB_NAME="libfrida-gadget.so"
 LIB_BASE="libfrida-gadget"
 LIB_LOAD_NAME="frida-gadget"
+LIB_NAME_EXPLICIT=0
+STEALTH_MODE=0
+WRAPPER_CLASS=""
+PROVIDER_CLASS=""
+PROVIDER_AUTHORITY=""
+NSC_NAME=""
+
+EFF_WRAPPER_CLASS="FridaApplication"
+EFF_PROVIDER_CLASS="FridaProvider"
+EFF_PROVIDER_AUTHORITY=""
+EFF_NSC_NAME="frida_network_security_config"
 
 GADGET_PATH=""
 GADGET_SOURCE=""       # local | download
 FRIDA_VERSION=""
 GADGET_DOWNLOAD=0
+GADGET_SHA256=""
+APKTOOL_VERSION=""
+APKTOOL_SHA256=""
+BUNDLETOOL_PATH=""
+OFFLINE=0
 
 ELF_TARGET=""
+ELF_BACKEND="auto"     # auto | patchelf | lief
+FAST_ELF=0
+NO_RES=0
+USE_AAPT2=0
+SAME_DEX=0
+PAGE_ALIGN="auto"      # auto | 4 | 16
+PAGE_ALIGN_FINAL="4"
+ZIPALIGN_HAS_P=0
 COMPRESS_MODE="none"
 DEBUGGABLE=0
 CLEARTEXT=0
@@ -261,6 +316,7 @@ KS_PASS_SPEC=""; KEY_PASS_SPEC=""
 OUT_PATH=""
 DO_ADB=""              # "" unset | 0 | 1
 ADB_SERIAL=""
+FROM_DEVICE_PKG=""
 ASSUME_YES=0
 DRY_RUN=0
 KEEP_WORK=0
@@ -268,12 +324,16 @@ LOG_ENABLED=1
 LOG_FILE=""
 PROFILE_LOAD=""
 PROFILE_SAVE=""
+DUMP_HELPERS_DIR=""
 
 APKTOOL_JAR=""
 APKTOOL=()
 APKTOOL_SOURCE=""
 WORK=""
 APSIG_PY=""
+ELF_PY=""
+SPLIT_PY=""
+AXML_PY=""
 ADB_BIN=""
 TINY_APK=""
 
@@ -359,6 +419,11 @@ find_build_tool() {
 
 detect_gadget_abi() {
     local f="$1" mach=""
+    if [ -n "${ELF_PY:-}" ] && [ -f "$ELF_PY" ]; then
+        if python3 "$ELF_PY" abi "$f" 2>/dev/null; then
+            return 0
+        fi
+    fi
     if command -v readelf >/dev/null 2>&1; then
         mach=$(readelf -h "$f" 2>/dev/null | sed -n 's/^ *Machine: *//p' | head -n 1)
     fi
@@ -374,7 +439,7 @@ detect_gadget_abi() {
     esac
 }
 
-# Prints the supported lib/<abi>/ entries of an APK or split bundle, one per line.
+# Prints the supported lib/<abi>/ entries of an APK, split bundle (all splits + base), or .aab.
 detect_abis_for() {
     python3 - "$1" <<'PY'
 import io, os, sys, zipfile
@@ -382,34 +447,31 @@ import io, os, sys, zipfile
 path = sys.argv[1]
 ext = os.path.splitext(path)[1].lower()
 
-def abis_from_zip(zf):
+def abis_from_zip(zf, prefix='lib/'):
     out = set()
     for n in zf.namelist():
-        p = n.split('/')
-        if len(p) >= 3 and p[0] == 'lib' and p[1]:
-            out.add(p[1])
+        if not n.startswith(prefix):
+            continue
+        p = n[len(prefix):].split('/')
+        if len(p) >= 2 and p[0]:
+            out.add(p[0])
     return out
-
-def base_member(z):
-    names = [n for n in z.namelist() if n.lower().endswith('.apk')]
-    for n in names:
-        if n.lower().split('/')[-1] == 'base.apk':
-            return n
-    cand = [n for n in names if '.config.' not in n.lower()]
-    if len(cand) == 1:
-        return cand[0]
-    if cand:
-        return max(cand, key=lambda n: z.getinfo(n).file_size)
-    return None
 
 abis = set()
 try:
-    if ext in ('.xapk', '.apks', '.apkm', '.zip'):
+    if ext == '.aab':
         with zipfile.ZipFile(path) as z:
-            b = base_member(z)
-            if b:
-                with zipfile.ZipFile(io.BytesIO(z.read(b))) as zb:
-                    abis = abis_from_zip(zb)
+            abis = abis_from_zip(z, prefix='base/lib/')
+    elif ext in ('.xapk', '.apks', '.apkm', '.zip'):
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if not n.lower().endswith('.apk'):
+                    continue
+                try:
+                    with zipfile.ZipFile(io.BytesIO(z.read(n))) as zs:
+                        abis |= abis_from_zip(zs)
+                except Exception:
+                    pass
     else:
         with zipfile.ZipFile(path) as z:
             abis = abis_from_zip(z)
@@ -550,6 +612,844 @@ PY
     BUILTIN_SIG_JS="$WORK_BUILTIN_DIR/sig_bypass.js"
 }
 
+write_elf_helper() {
+    ELF_PY="$WORK/elf_helper.py"
+    cat > "$ELF_PY" <<'PY'
+#!/usr/bin/env python3
+"""ELF inspector and DT_NEEDED patcher (patchelf or LIEF) with PT_LOAD p_align checks."""
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+
+EM_TO_ABI = {
+    183: 'arm64-v8a',
+    40: 'armeabi-v7a',
+    62: 'x86_64',
+    3: 'x86',
+}
+
+PT_LOAD = 1
+PT_DYNAMIC = 2
+DT_NULL = 0
+DT_NEEDED = 1
+DT_STRTAB = 5
+
+
+def read_elf_meta(path):
+    with open(path, 'rb') as f:
+        ident = f.read(16)
+        if len(ident) < 16 or ident[:4] != b'\x7fELF':
+            raise ValueError('not an ELF file: %s' % path)
+        ei_class = ident[4]
+        ei_data = ident[5]
+        if ei_data == 1:
+            end = '<'
+        elif ei_data == 2:
+            end = '>'
+        else:
+            raise ValueError('invalid ELF endianness')
+
+        if ei_class == 2:  # ELF64
+            hdr = f.read(48)
+            e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, \
+                e_ehsize, e_phentsize, e_phnum = struct.unpack_from(end + 'HHIQQQIHHH', hdr, 0)
+            ph_fmt = end + 'IIQQQQQQ'
+        elif ei_class == 1:  # ELF32
+            hdr = f.read(36)
+            e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags, \
+                e_ehsize, e_phentsize, e_phnum = struct.unpack_from(end + 'HHIIIIIHHH', hdr, 0)
+            ph_fmt = end + 'IIIIIIII'
+        else:
+            raise ValueError('invalid ELF class')
+
+        loads = []
+        dyn_info = None
+        for i in range(e_phnum):
+            f.seek(e_phoff + i * e_phentsize)
+            raw = f.read(struct.calcsize(ph_fmt))
+            if len(raw) < struct.calcsize(ph_fmt):
+                break
+            if ei_class == 2:
+                p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = \
+                    struct.unpack(ph_fmt, raw)
+            else:
+                p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align = \
+                    struct.unpack(ph_fmt, raw)
+            if p_type == PT_LOAD:
+                loads.append({
+                    'offset': p_offset,
+                    'vaddr': p_vaddr,
+                    'filesz': p_filesz,
+                    'memsz': p_memsz,
+                    'align': p_align,
+                    'congruent': (p_align == 0) or ((p_offset % p_align) == (p_vaddr % p_align)),
+                })
+            elif p_type == PT_DYNAMIC:
+                dyn_info = (p_offset, p_filesz)
+
+        needed = []
+        if dyn_info is not None:
+            d_off, d_sz = dyn_info
+            f.seek(d_off)
+            d_raw = f.read(d_sz)
+            step = 16 if ei_class == 2 else 8
+            dfmt = (end + 'qQ') if ei_class == 2 else (end + 'iI')
+            strtab_va = None
+            needed_offs = []
+            for pos in range(0, len(d_raw) - step + 1, step):
+                tag, val = struct.unpack_from(dfmt, d_raw, pos)
+                if tag == DT_NULL:
+                    break
+                if tag == DT_NEEDED:
+                    needed_offs.append(val)
+                elif tag == DT_STRTAB:
+                    strtab_va = val
+            if strtab_va is not None and needed_offs:
+                strtab_off = None
+                for seg in loads:
+                    if seg['vaddr'] <= strtab_va < seg['vaddr'] + seg['filesz']:
+                        strtab_off = seg['offset'] + (strtab_va - seg['vaddr'])
+                        break
+                if strtab_off is not None:
+                    for off in needed_offs:
+                        f.seek(strtab_off + off)
+                        chunk = f.read(512)
+                        nul = chunk.find(b'\x00')
+                        if nul >= 0:
+                            chunk = chunk[:nul]
+                        needed.append(chunk.decode('utf-8', errors='replace'))
+
+    min_align = min((s['align'] for s in loads), default=0)
+    all_congruent = all(s['congruent'] for s in loads)
+    return {
+        'class': 64 if ei_class == 2 else 32,
+        'machine': e_machine,
+        'abi': EM_TO_ABI.get(e_machine, ''),
+        'loads': loads,
+        'min_align': min_align,
+        'all_congruent': all_congruent,
+        'needed': needed,
+    }
+
+
+def _have_lief():
+    try:
+        import lief  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _patch_with_lief(path, add_lib, remove_libs):
+    import lief
+    binary = lief.ELF.parse(path)
+    if binary is None:
+        raise RuntimeError('lief.ELF.parse returned None for %s' % path)
+    existing = list(binary.libraries)
+    for rem in remove_libs:
+        if rem in existing:
+            binary.remove_library(rem)
+    if add_lib and add_lib not in list(binary.libraries):
+        binary.add_library(add_lib)
+    tmp = path + '.lief.tmp'
+    binary.write(tmp)
+    os.replace(tmp, path)
+
+
+def _patch_with_patchelf(path, add_lib, remove_libs):
+    patchelf = shutil.which('patchelf')
+    if not patchelf:
+        raise RuntimeError('patchelf not found in PATH')
+    cur = subprocess.check_output([patchelf, '--print-needed', path], text=True, stderr=subprocess.DEVNULL).split()
+    for rem in remove_libs:
+        if rem in cur:
+            subprocess.check_call([patchelf, '--remove-needed', rem, path])
+    if add_lib and add_lib not in cur:
+        subprocess.check_call([patchelf, '--add-needed', add_lib, path])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p_abi = sub.add_parser('abi')
+    p_abi.add_argument('path')
+
+    p_need = sub.add_parser('needed')
+    p_need.add_argument('path')
+
+    p_chk = sub.add_parser('check-align')
+    p_chk.add_argument('path')
+    p_chk.add_argument('--min', type=int, default=16384, dest='min_align')
+
+    p_pat = sub.add_parser('patch')
+    p_pat.add_argument('path')
+    p_pat.add_argument('--add', required=True)
+    p_pat.add_argument('--remove', default='')
+    p_pat.add_argument('--backend', default='auto', choices=('auto', 'patchelf', 'lief'))
+    p_pat.add_argument('--min-align', type=int, default=0)
+
+    args = ap.parse_args()
+    if args.cmd == 'abi':
+        meta = read_elf_meta(args.path)
+        if not meta['abi']:
+            return 1
+        print(meta['abi'])
+        return 0
+    if args.cmd == 'needed':
+        meta = read_elf_meta(args.path)
+        for n in meta['needed']:
+            print(n)
+        return 0
+    if args.cmd == 'check-align':
+        meta = read_elf_meta(args.path)
+        print('min_align=%d congruent=%s' % (meta['min_align'], 'true' if meta['all_congruent'] else 'false'))
+        if meta['min_align'] < args.min_align or not meta['all_congruent']:
+            return 1
+        return 0
+    if args.cmd == 'patch':
+        before = read_elf_meta(args.path)
+        remove_libs = [x for x in args.remove.split(',') if x and x != args.add]
+        backup = args.path + '.orig.bak'
+        shutil.copy2(args.path, backup)
+        have_pe = shutil.which('patchelf') is not None
+        have_lf = _have_lief()
+        used = None
+        try:
+            if args.backend == 'lief':
+                if not have_lf:
+                    raise RuntimeError('python lief module not installed')
+                _patch_with_lief(args.path, args.add, remove_libs)
+                used = 'lief'
+            elif args.backend == 'patchelf':
+                _patch_with_patchelf(args.path, args.add, remove_libs)
+                used = 'patchelf'
+            else:
+                if have_pe:
+                    _patch_with_patchelf(args.path, args.add, remove_libs)
+                    used = 'patchelf'
+                    after_try = read_elf_meta(args.path)
+                    # If patchelf degraded PT_LOAD alignment and LIEF is available, retry with LIEF.
+                    if have_lf and (
+                        after_try['min_align'] < before['min_align'] or not after_try['all_congruent']
+                    ):
+                        shutil.copy2(backup, args.path)
+                        _patch_with_lief(args.path, args.add, remove_libs)
+                        used = 'lief'
+                elif have_lf:
+                    _patch_with_lief(args.path, args.add, remove_libs)
+                    used = 'lief'
+                else:
+                    raise RuntimeError('neither patchelf nor python lief is available')
+            after = read_elf_meta(args.path)
+            if args.add not in after['needed']:
+                raise RuntimeError('DT_NEEDED %s missing after %s patch' % (args.add, used))
+            warn = ''
+            if after['min_align'] < before['min_align'] or not after['all_congruent']:
+                warn = 'align_degraded(%d->%d,congruent=%s)' % (
+                    before['min_align'], after['min_align'], after['all_congruent']
+                )
+            elif args.min_align and after['min_align'] < args.min_align:
+                warn = 'align_below_target(%d<%d)' % (after['min_align'], args.min_align)
+            print('backend=%s before_align=%d after_align=%d congruent=%s warn=%s' % (
+                used, before['min_align'], after['min_align'],
+                'true' if after['all_congruent'] else 'false', warn
+            ))
+            return 0
+        finally:
+            if os.path.exists(backup):
+                os.remove(backup)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+PY
+    chmod +x "$ELF_PY"
+}
+
+write_split_helper() {
+    SPLIT_PY="$WORK/split_lib.py"
+    cat > "$SPLIT_PY" <<'PY'
+#!/usr/bin/env python3
+"""Split APK bundle inspector and compression-preserving ZIP rewriter."""
+import argparse
+import io
+import json
+import os
+import sys
+import zipfile
+
+SUPPORTED_ABIS = ('arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86')
+
+
+def find_apks(bundle_dir):
+    apks = []
+    for dp, _dn, fns in os.walk(bundle_dir):
+        for fn in fns:
+            if fn.lower().endswith('.apk'):
+                p = os.path.join(dp, fn)
+                apks.append((os.path.relpath(p, bundle_dir), os.path.getsize(p)))
+    apks.sort(key=lambda t: t[0])
+    return apks
+
+
+def pick_base(apks):
+    for rel, sz in apks:
+        low = rel.lower()
+        if low == 'base.apk' or low.endswith('/base.apk'):
+            return rel
+    cand = [(rel, sz) for rel, sz in apks if '.config.' not in rel.lower()]
+    if len(cand) == 1:
+        return cand[0][0]
+    if cand:
+        return max(cand, key=lambda t: t[1])[0]
+    return max(apks, key=lambda t: t[1])[0]
+
+
+def inspect_bundle(bundle_dir):
+    apks = find_apks(bundle_dir)
+    if not apks:
+        raise RuntimeError('no .apk files found in bundle')
+    base = pick_base(apks)
+    splits = [rel for rel, _sz in apks if rel != base]
+    abi_owners = {}
+    so_locations = {}
+    abis_found = set()
+    for rel in [base] + splits:
+        full = os.path.join(bundle_dir, rel)
+        owner = 'base' if rel == base else rel
+        try:
+            with zipfile.ZipFile(full) as z:
+                for n in z.namelist():
+                    parts = n.split('/')
+                    if len(parts) >= 3 and parts[0] == 'lib' and parts[1]:
+                        abi = parts[1]
+                        if abi in SUPPORTED_ABIS:
+                            abis_found.add(abi)
+                            abi_owners.setdefault(abi, owner)
+                        if n.endswith('.so'):
+                            so_locations.setdefault(n, owner)
+        except Exception as e:
+            sys.stderr.write('split_lib: warning reading %s: %s\n' % (rel, e))
+    return {
+        'base': base,
+        'splits': splits,
+        'abis': [a for a in SUPPORTED_ABIS if a in abis_found],
+        'abi_owners': abi_owners,
+        'so_locations': so_locations,
+    }
+
+
+def parse_kv(items):
+    out = {}
+    for item in items or []:
+        if '=' not in item:
+            raise ValueError('expected KEY=VAL, got %r' % item)
+        k, v = item.split('=', 1)
+        out[k] = v
+    return out
+
+
+def patch_zip(in_apk, out_apk, mode, lib_base, remove_names, add_map, replace_map):
+    rem_set = set(x for x in remove_names if x)
+    # add_map: arc_path -> local_file, replace_map: arc_path -> local_file
+    incoming = {}
+    incoming.update(add_map)
+    incoming.update(replace_map)
+
+    def compress_for(arc_name, orig_type):
+        if not arc_name.endswith('.so') or not arc_name.startswith('lib/'):
+            return orig_type
+        if mode == 'all':
+            return zipfile.ZIP_DEFLATED
+        if mode == 'gadget':
+            if os.path.basename(arc_name) == lib_base + '.so':
+                return zipfile.ZIP_DEFLATED
+            return zipfile.ZIP_STORED
+        # none: keep native libs stored (uncompressed) for page alignment
+        return zipfile.ZIP_STORED
+
+    tmp_out = out_apk + '.tmp'
+    written = set()
+    with zipfile.ZipFile(in_apk, 'r') as zin, zipfile.ZipFile(tmp_out, 'w', allowZip64=True) as zout:
+        for info in zin.infolist():
+            name = info.filename
+            # Drop old META-INF v1 signature files when modifying an APK so apksigner signs cleanly.
+            upper = name.upper()
+            if upper.startswith('META-INF/') and (
+                upper.endswith('.SF') or upper.endswith('.RSA') or upper.endswith('.DSA')
+                or upper.endswith('.EC') or upper == 'META-INF/MANIFEST.MF'
+            ):
+                continue
+            if name in rem_set and name not in incoming:
+                continue
+            zi = zipfile.ZipInfo(name, date_time=info.date_time)
+            zi.external_attr = info.external_attr
+            zi.create_system = info.create_system
+            if name in incoming:
+                src = incoming[name]
+                data = open(src, 'rb').read()
+                zi.compress_type = compress_for(name, info.compress_type)
+                zout.writestr(zi, data)
+                written.add(name)
+            else:
+                data = zin.read(name)
+                zi.compress_type = compress_for(name, info.compress_type)
+                zout.writestr(zi, data)
+                written.add(name)
+
+        for name, src in sorted(incoming.items()):
+            if name in written:
+                continue
+            zi = zipfile.ZipInfo(name, date_time=(1981, 1, 1, 1, 1, 2))
+            zi.external_attr = 0o644 << 16
+            zi.compress_type = compress_for(name, zipfile.ZIP_STORED)
+            zout.writestr(zi, open(src, 'rb').read())
+            written.add(name)
+
+    os.replace(tmp_out, out_apk)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    p_ins = sub.add_parser('inspect')
+    p_ins.add_argument('bundle_dir')
+
+    p_pz = sub.add_parser('patch-zip')
+    p_pz.add_argument('in_apk')
+    p_pz.add_argument('out_apk')
+    p_pz.add_argument('--mode', default='none', choices=('none', 'gadget', 'all'))
+    p_pz.add_argument('--lib-base', required=True)
+    p_pz.add_argument('--remove', action='append', default=[], help='archive paths to remove')
+    p_pz.add_argument('--add', action='append', default=[], help='ARC_PATH=LOCAL_FILE')
+    p_pz.add_argument('--replace', action='append', default=[], help='ARC_PATH=LOCAL_FILE')
+
+    args = ap.parse_args()
+    if args.cmd == 'inspect':
+        print(json.dumps(inspect_bundle(args.bundle_dir), indent=2))
+        return 0
+    if args.cmd == 'patch-zip':
+        add_map = parse_kv(args.add)
+        rep_map = parse_kv(args.replace)
+        patch_zip(args.in_apk, args.out_apk, args.mode, args.lib_base, args.remove, add_map, rep_map)
+        return 0
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+PY
+    chmod +x "$SPLIT_PY"
+}
+
+write_axml_helper() {
+    AXML_PY="$WORK/axml_patch.py"
+    cat > "$AXML_PY" <<'PY'
+#!/usr/bin/env python3
+"""Minimal binary Android XML (AXML) inspector and extractNativeLibs patcher.
+
+Used by --fast-elf (no-apktool path) and --no-res. Handles both:
+  - In-place patching when android:extractNativeLibs already exists on <application>
+  - Clean attribute insertion when android:extractNativeLibs is absent
+Exits with code 3 when the AXML layout cannot be safely mutated in place.
+"""
+import argparse
+import json
+import struct
+import sys
+
+RES_XML_TYPE = 0x0003
+RES_STRING_POOL_TYPE = 0x0001
+RES_XML_RESOURCE_MAP_TYPE = 0x0180
+RES_XML_START_ELEMENT_TYPE = 0x0102
+RES_XML_END_ELEMENT_TYPE = 0x0103
+
+TYPE_STRING = 0x03
+TYPE_INT_BOOLEAN = 0x12
+NO_INDEX = 0xFFFFFFFF
+RES_ID_EXTRACT_NATIVE_LIBS = 0x010104EA
+ANDROID_NS = 'http://schemas.android.com/apk/res/android'
+
+
+def read_u16(b, o):
+    return struct.unpack_from('<H', b, o)[0]
+
+
+def read_u32(b, o):
+    return struct.unpack_from('<I', b, o)[0]
+
+
+def decode_len8(b, o):
+    v = b[o]
+    if v & 0x80:
+        return ((v & 0x7F) << 8) | b[o + 1], 2
+    return v, 1
+
+
+def decode_len16(b, o):
+    v = read_u16(b, o)
+    if v & 0x8000:
+        return ((v & 0x7FFF) << 16) | read_u16(b, o + 2), 4
+    return v, 2
+
+
+def parse_string_pool(chunk):
+    _typ, hdr_size, _sz = struct.unpack_from('<HHI', chunk, 0)
+    string_count, style_count, flags, strings_start, styles_start = struct.unpack_from('<IIIII', chunk, 8)
+    is_utf8 = bool(flags & (1 << 8))
+    offsets = [read_u32(chunk, hdr_size + i * 4) for i in range(string_count)]
+    strings = []
+    for off in offsets:
+        pos = strings_start + off
+        if is_utf8:
+            _u16len, n1 = decode_len8(chunk, pos)
+            blen, n2 = decode_len8(chunk, pos + n1)
+            raw = chunk[pos + n1 + n2:pos + n1 + n2 + blen]
+            strings.append(raw.decode('utf-8', errors='replace'))
+        else:
+            ulen, n1 = decode_len16(chunk, pos)
+            raw = chunk[pos + n1:pos + n1 + ulen * 2]
+            strings.append(raw.decode('utf-16le', errors='replace'))
+    return {
+        'strings': strings,
+        'is_utf8': is_utf8,
+        'flags': flags,
+        'style_count': style_count,
+        'styles_start': styles_start,
+        'strings_start': strings_start,
+        'hdr_size': hdr_size,
+    }
+
+
+def encode_string(s, is_utf8):
+    if is_utf8:
+        raw = s.encode('utf-8')
+        u16_len = len(s.encode('utf-16le')) // 2
+        b_len = len(raw)
+
+        def enc8(n):
+            return bytes([n]) if n < 0x80 else bytes([0x80 | (n >> 8), n & 0xFF])
+
+        return enc8(u16_len) + enc8(b_len) + raw + b'\x00'
+    raw = s.encode('utf-16le')
+    u16_len = len(raw) // 2
+
+    def enc16(n):
+        return struct.pack('<H', n) if n < 0x8000 else struct.pack('<HH', 0x8000 | (n >> 16), n & 0xFFFF)
+
+    return enc16(u16_len) + raw + b'\x00\x00'
+
+
+def rebuild_string_pool(pool_chunk, pool_info, new_strings):
+    if pool_info['style_count'] != 0:
+        return None  # don't risk shifting style offsets
+    is_utf8 = pool_info['is_utf8']
+    hdr_size = 28
+    offsets = []
+    blob = bytearray()
+    for s in new_strings:
+        offsets.append(len(blob))
+        blob.extend(encode_string(s, is_utf8))
+    while len(blob) % 4 != 0:
+        blob.append(0)
+    strings_start = hdr_size + len(new_strings) * 4
+    total_size = strings_start + len(blob)
+    out = bytearray()
+    out.extend(struct.pack('<HHI', RES_STRING_POOL_TYPE, hdr_size, total_size))
+    out.extend(struct.pack('<IIIII', len(new_strings), 0, pool_info['flags'], strings_start, 0))
+    for off in offsets:
+        out.extend(struct.pack('<I', off))
+    out.extend(blob)
+    return bytes(out)
+
+
+def parse_chunks(data):
+    typ, hdr_size, total_size = struct.unpack_from('<HHI', data, 0)
+    if typ != RES_XML_TYPE or hdr_size != 8:
+        raise ValueError('not a binary AXML document')
+    chunks = []
+    pos = hdr_size
+    limit = min(total_size, len(data))
+    while pos + 8 <= limit:
+        ctyp, chdr, csz = struct.unpack_from('<HHI', data, pos)
+        if csz < 8 or pos + csz > len(data):
+            raise ValueError('corrupt AXML chunk at offset %d' % pos)
+        chunks.append((ctyp, chdr, pos, csz))
+        pos += csz
+    return chunks
+
+
+def get_str(strings, idx):
+    if 0 <= idx < len(strings):
+        return strings[idx]
+    return ''
+
+
+def inspect_and_patch(data, set_extract_native_libs=False):
+    chunks = parse_chunks(data)
+    if not chunks or chunks[0][0] != RES_STRING_POOL_TYPE:
+        raise ValueError('missing AXML string pool')
+    sp_idx = 0
+    _ct, _ch, sp_off, sp_sz = chunks[sp_idx]
+    sp_info = parse_string_pool(data[sp_off:sp_off + sp_sz])
+    strings = sp_info['strings']
+
+    res_map_idx = None
+    res_ids = []
+    for i, (ct, ch, off, sz) in enumerate(chunks):
+        if ct == RES_XML_RESOURCE_MAP_TYPE:
+            res_map_idx = i
+            res_ids = [read_u32(data, p) for p in range(off + ch, off + sz, 4)]
+            break
+
+    pkg = ''
+    app_name = ''
+    extract_val = None
+    launcher = ''
+    stack = []
+    cur_activity = None
+    has_main = False
+    has_launcher = False
+    app_chunk_idx = None
+    app_attr_patch_off = None
+    app_insert_info = None
+    android_ns_idx = -1
+
+    for i, (ct, ch, off, sz) in enumerate(chunks):
+        if ct == RES_XML_START_ELEMENT_TYPE:
+            ns_idx, name_idx, attr_start, attr_size, attr_count = struct.unpack_from('<IIHHH', data, off + 16)
+            tag = get_str(strings, name_idx)
+            attrs = {}
+            attrs_list = []
+            for ai in range(attr_count):
+                ao = off + 16 + attr_start + ai * attr_size
+                a_ns, a_name, a_raw, a_vsize, _a_res0, a_vtype, a_vdata = struct.unpack_from('<IIIHBBI', data, ao)
+                an_str = get_str(strings, a_name)
+                ans_str = get_str(strings, a_ns)
+                if ans_str == ANDROID_NS and android_ns_idx < 0:
+                    android_ns_idx = a_ns
+                rid = res_ids[a_name] if a_name < len(res_ids) else 0
+                attrs[(ans_str, an_str)] = (a_vtype, a_vdata, a_raw, ao, rid)
+                attrs_list.append((ai, rid, a_ns, a_name, a_vtype, a_vdata, ao))
+            stack.append(tag)
+            if tag == 'manifest':
+                raw_pkg = attrs.get(('', 'package'))
+                if raw_pkg:
+                    pkg = get_str(strings, raw_pkg[1]) if raw_pkg[0] == TYPE_STRING else get_str(strings, raw_pkg[2])
+            elif tag == 'application':
+                app_chunk_idx = i
+                nm = attrs.get((ANDROID_NS, 'name'))
+                if nm:
+                    app_name = get_str(strings, nm[1]) if nm[0] == TYPE_STRING else get_str(strings, nm[2])
+                ex = attrs.get((ANDROID_NS, 'extractNativeLibs'))
+                if ex is None:
+                    for item in attrs_list:
+                        if item[1] == RES_ID_EXTRACT_NATIVE_LIBS:
+                            ex = attrs[(get_str(strings, item[2]), get_str(strings, item[3]))]
+                            break
+                if ex is not None:
+                    extract_val = (ex[1] != 0)
+                    app_attr_patch_off = ex[3] + 12  # offset of TypedValue (size,res0,dataType,data)
+                else:
+                    app_insert_info = (attr_start, attr_size, attr_count, attrs_list)
+            elif tag in ('activity', 'activity-alias'):
+                target_attr = attrs.get((ANDROID_NS, 'targetActivity')) or attrs.get((ANDROID_NS, 'name'))
+                if target_attr:
+                    cur_activity = get_str(strings, target_attr[1]) if target_attr[0] == TYPE_STRING else get_str(strings, target_attr[2])
+                else:
+                    cur_activity = None
+                has_main = False
+                has_launcher = False
+            elif tag == 'action' and 'intent-filter' in stack and cur_activity:
+                nm = attrs.get((ANDROID_NS, 'name'))
+                val = (get_str(strings, nm[1]) if nm[0] == TYPE_STRING else get_str(strings, nm[2])) if nm else ''
+                if val == 'android.intent.action.MAIN':
+                    has_main = True
+            elif tag == 'category' and 'intent-filter' in stack and cur_activity:
+                nm = attrs.get((ANDROID_NS, 'name'))
+                val = (get_str(strings, nm[1]) if nm[0] == TYPE_STRING else get_str(strings, nm[2])) if nm else ''
+                if val == 'android.intent.category.LAUNCHER':
+                    has_launcher = True
+        elif ct == RES_XML_END_ELEMENT_TYPE:
+            _ns, name_idx = struct.unpack_from('<II', data, off + 16)
+            tag = get_str(strings, name_idx)
+            if tag == 'intent-filter' and cur_activity and has_main and has_launcher and not launcher:
+                launcher = cur_activity
+            elif tag in ('activity', 'activity-alias'):
+                cur_activity = None
+            if stack:
+                stack.pop()
+
+    def resolve_cls(c):
+        if not c:
+            return ''
+        if c.startswith('.'):
+            return pkg + c
+        if '.' not in c:
+            return pkg + '.' + c
+        return c
+
+    info = {
+        'pkg': pkg,
+        'orig_app': resolve_cls(app_name) if app_name else 'android.app.Application',
+        'launcher': resolve_cls(launcher),
+        'extract_native_libs': extract_val,
+        'action': 'none',
+    }
+    if not set_extract_native_libs:
+        return info, data
+    if app_chunk_idx is None:
+        return info, None
+
+    if app_attr_patch_off is not None:
+        out = bytearray(data)
+        struct.pack_into('<HBBI', out, app_attr_patch_off, 8, 0, TYPE_INT_BOOLEAN, 0xFFFFFFFF)
+        info['extract_native_libs'] = True
+        info['action'] = 'updated_inplace' if extract_val is not True else 'already_true'
+        return info, bytes(out)
+
+    # Insert android:extractNativeLibs="true" into <application>
+    if res_map_idx is None or android_ns_idx < 0 or app_insert_info is None:
+        return info, None
+    attr_start, attr_size, attr_count, attrs_list = app_insert_info
+    if attr_size != 20 or attr_start != 20:
+        return info, None
+
+    # Find or add "extractNativeLibs" string at index == len(res_ids) (so res map stays aligned)
+    new_strings = list(strings)
+    new_res_ids = list(res_ids)
+    ex_str_idx = None
+    for idx, rid in enumerate(new_res_ids):
+        if rid == RES_ID_EXTRACT_NATIVE_LIBS and idx < len(new_strings) and new_strings[idx] == 'extractNativeLibs':
+            ex_str_idx = idx
+            break
+    if ex_str_idx is None:
+        insert_pos = len(new_res_ids)
+        if insert_pos > len(new_strings):
+            return info, None
+        new_strings.insert(insert_pos, 'extractNativeLibs')
+        new_res_ids.insert(insert_pos, RES_ID_EXTRACT_NATIVE_LIBS)
+        ex_str_idx = insert_pos
+        shifted = True
+    else:
+        shifted = False
+
+    def remap(idx):
+        if idx == NO_INDEX or not shifted:
+            return idx
+        return idx + 1 if idx >= ex_str_idx else idx
+
+    new_sp = rebuild_string_pool(data[sp_off:sp_off + sp_sz], sp_info, new_strings)
+    if new_sp is None:
+        return info, None
+
+    # Build new resource map chunk
+    rm_body = b''.join(struct.pack('<I', r) for r in new_res_ids)
+    new_rm = struct.pack('<HHI', RES_XML_RESOURCE_MAP_TYPE, 8, 8 + len(rm_body)) + rm_body
+
+    # Determine sorted insertion slot by resource ID
+    insert_ai = attr_count
+    for ai, rid, _ans, _an, _vt, _vd, _ao in attrs_list:
+        if rid == 0 or rid > RES_ID_EXTRACT_NATIVE_LIBS:
+            insert_ai = ai
+            break
+
+    new_chunks = []
+    for i, (ct, ch, off, sz) in enumerate(chunks):
+        if i == sp_idx:
+            new_chunks.append(new_sp)
+            continue
+        if i == res_map_idx:
+            new_chunks.append(new_rm)
+            continue
+        chunk_bytes = bytearray(data[off:off + sz])
+        if shifted:
+            # Remap string pool indices in all XML chunks
+            comment_idx = read_u32(chunk_bytes, 12)
+            if comment_idx != NO_INDEX:
+                struct.pack_into('<I', chunk_bytes, 12, remap(comment_idx))
+            if ct in (0x0100, 0x0101):  # start/end namespace
+                p_idx, u_idx = struct.unpack_from('<II', chunk_bytes, 16)
+                struct.pack_into('<II', chunk_bytes, 16, remap(p_idx), remap(u_idx))
+            elif ct == RES_XML_END_ELEMENT_TYPE:
+                ns_idx, nm_idx = struct.unpack_from('<II', chunk_bytes, 16)
+                struct.pack_into('<II', chunk_bytes, 16, remap(ns_idx), remap(nm_idx))
+            elif ct == 0x0104:  # CDATA
+                d_idx = read_u32(chunk_bytes, 16)
+                struct.pack_into('<I', chunk_bytes, 16, remap(d_idx))
+            elif ct == RES_XML_START_ELEMENT_TYPE:
+                ns_idx, nm_idx = struct.unpack_from('<II', chunk_bytes, 16)
+                struct.pack_into('<II', chunk_bytes, 16, remap(ns_idx), remap(nm_idx))
+                a_start, a_size, a_cnt = struct.unpack_from('<HHH', chunk_bytes, 24)
+                for ai in range(a_cnt):
+                    ao = 16 + a_start + ai * a_size
+                    a_ns, a_nm, a_raw, _vs, _r0, a_vt, a_vd = struct.unpack_from('<IIIHBBI', chunk_bytes, ao)
+                    struct.pack_into('<III', chunk_bytes, ao, remap(a_ns), remap(a_nm), remap(a_raw))
+                    if a_vt == TYPE_STRING:
+                        struct.pack_into('<I', chunk_bytes, ao + 16, remap(a_vd))
+                id_i, cls_i, sty_i = struct.unpack_from('<HHH', chunk_bytes, 30)
+                if i == app_chunk_idx:
+                    # Attribute indices are 1-based; shift those after insert_ai
+                    def bump(v):
+                        return v + 1 if v > 0 and (v - 1) >= insert_ai else v
+                    struct.pack_into('<HHH', chunk_bytes, 30, bump(id_i), bump(cls_i), bump(sty_i))
+        if i == app_chunk_idx:
+            a_start, a_size, a_cnt = struct.unpack_from('<HHH', chunk_bytes, 24)
+            new_attr = struct.pack(
+                '<IIIHBBI',
+                remap(android_ns_idx),
+                ex_str_idx,
+                NO_INDEX,
+                8,
+                0,
+                TYPE_INT_BOOLEAN,
+                0xFFFFFFFF,
+            )
+            ins_pos = 16 + a_start + insert_ai * a_size
+            chunk_bytes = chunk_bytes[:ins_pos] + new_attr + chunk_bytes[ins_pos:]
+            struct.pack_into('<H', chunk_bytes, 28, a_cnt + 1)
+            struct.pack_into('<I', chunk_bytes, 4, len(chunk_bytes))
+        new_chunks.append(bytes(chunk_bytes))
+
+    body = b''.join(new_chunks)
+    out = struct.pack('<HHI', RES_XML_TYPE, 8, 8 + len(body)) + body
+    info['extract_native_libs'] = True
+    info['action'] = 'inserted'
+    return info, out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('in_xml')
+    ap.add_argument('--out', default='')
+    ap.add_argument('--set-extract-native-libs', action='store_true')
+    args = ap.parse_args()
+
+    data = open(args.in_xml, 'rb').read()
+    info, patched = inspect_and_patch(data, set_extract_native_libs=args.set_extract_native_libs)
+    if args.set_extract_native_libs:
+        if patched is None:
+            sys.stderr.write('axml_patch: cannot safely patch binary AXML\n')
+            return 3
+        target = args.out or args.in_xml
+        with open(target, 'wb') as fh:
+            fh.write(patched)
+    print(json.dumps(info))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
+PY
+    chmod +x "$AXML_PY"
+}
+
 check_tools() {
     local missing=()
     local t
@@ -561,15 +1461,49 @@ check_tools() {
     fi
     ZIPALIGN=$(find_build_tool zipalign) || die "zipalign not found (install Android build-tools or add it to PATH)"
     APKSIGNER=$(find_build_tool apksigner) || die "apksigner not found (install Android build-tools or add it to PATH)"
-    if ! command -v readelf >/dev/null 2>&1 && ! command -v file >/dev/null 2>&1; then
-        warn "Neither readelf nor file is available - ABI detection of existing gadget files will ask you."
+    local za_help
+    za_help=$("$ZIPALIGN" 2>&1 || true)
+    if [[ "$za_help" == *'-P <pagesize_kb>'* ]]; then
+        ZIPALIGN_HAS_P=1
+    else
+        ZIPALIGN_HAS_P=0
+    fi
+    if [ "$PAGE_ALIGN" = "auto" ]; then
+        if [ "$ZIPALIGN_HAS_P" = 1 ]; then PAGE_ALIGN_FINAL="16"; else PAGE_ALIGN_FINAL="4"; fi
+    elif [ "$PAGE_ALIGN" = "16" ]; then
+        if [ "$ZIPALIGN_HAS_P" = 1 ]; then
+            PAGE_ALIGN_FINAL="16"
+        else
+            warn "Installed zipalign does not support -P 16 (needs build-tools 35+) - falling back to 4 KB (-p)"
+            PAGE_ALIGN_FINAL="4"
+        fi
+    else
+        PAGE_ALIGN_FINAL="4"
     fi
     WORK=$(mktemp -d "$PWD/.frida-inject.XXXXXX") || die "Cannot create a work directory in $PWD"
     write_helper_scripts
+    write_elf_helper
+    write_split_helper
+    write_axml_helper
     write_patch_helper
     write_compress_helper
     mkdir -p "$CACHE_DIR" 2>/dev/null || true
     ADB_BIN=$(command -v adb 2>/dev/null || true)
+}
+
+dump_helpers() {
+    local dir="$1"
+    mkdir -p "$dir" || die "Cannot create helper dump dir: $dir"
+    WORK="$dir"
+    write_helper_scripts
+    write_elf_helper
+    write_split_helper
+    write_axml_helper
+    write_patch_helper
+    write_compress_helper
+    rm -rf "$WORK/builtin" "$WORK/tiny.apk"
+    WORK=""
+    ok "Dumped Python helpers to $dir"
 }
 
 # ------------------------------------------------------------ profile (JSON)
@@ -593,6 +1527,10 @@ arr('TARGETS', p.get('targets'))
 arr('ABIS_SEL', p.get('abis'))
 scalar('GADGET_PATH', p.get('gadget'))
 scalar('FRIDA_VERSION', p.get('frida_version'))
+scalar('GADGET_SHA256', p.get('gadget_sha256'))
+scalar('APKTOOL_VERSION', p.get('apktool_version'))
+scalar('APKTOOL_SHA256', p.get('apktool_sha256'))
+scalar('BUNDLETOOL_PATH', p.get('bundletool'))
 scalar('MODE', p.get('mode'))
 scalar('INTERACTION', p.get('interaction'))
 scalar('BIND_ADDR', p.get('bind'))
@@ -600,15 +1538,29 @@ scalar('PORT', p.get('port'))
 scalar('ON_LOAD', p.get('on_load'))
 scalar('CONNECT_HOST', p.get('connect_host'))
 scalar('CONNECT_PORT', p.get('connect_port'))
+scalar('SCRIPT_DIR_REMOTE', p.get('script_dir'))
+scalar('ON_CHANGE', p.get('on_change'))
 scalar('LIB_NAME', p.get('lib_name'))
+if p.get('lib_name'):
+    print('LIB_NAME_EXPLICIT=1')
+scalar('WRAPPER_CLASS', p.get('class_name'))
+scalar('PROVIDER_CLASS', p.get('provider_name'))
+scalar('PROVIDER_AUTHORITY', p.get('authority'))
+scalar('NSC_NAME', p.get('nsc_name'))
 scalar('ELF_TARGET', p.get('elf_target'))
+scalar('ELF_BACKEND', p.get('elf_backend'))
 scalar('COMPRESS_MODE', p.get('compress'))
+scalar('PAGE_ALIGN', p.get('page_align'))
 scalar('KS_PATH', p.get('ks'))
 scalar('KS_ALIAS', p.get('alias'))
 scalar('OUT_PATH', p.get('out'))
 scalar('ADB_SERIAL', p.get('serial'))
+scalar('FROM_DEVICE_PKG', p.get('from_device'))
 for key, var in (('debuggable', 'DEBUGGABLE'), ('cleartext', 'CLEARTEXT'),
-                 ('user_ca', 'USERCERT'), ('keep_work', 'KEEP_WORK')):
+                 ('user_ca', 'USERCERT'), ('keep_work', 'KEEP_WORK'),
+                 ('stealth', 'STEALTH_MODE'), ('fast_elf', 'FAST_ELF'),
+                 ('no_res', 'NO_RES'), ('use_aapt2', 'USE_AAPT2'),
+                 ('same_dex', 'SAME_DEX'), ('offline', 'OFFLINE')):
     if key in p:
         print('%s=%s' % (var, '1' if p[key] else '0'))
 if 'adb' in p and p['adb'] is not None:
@@ -640,15 +1592,26 @@ save_profile() {
     done
     PF_APKS="$(_join_sep "${APK_LIST[@]}")" \
     PF_GADGET="${GADGET_PATH}" PF_FRIDA_VERSION="${FRIDA_VERSION}" \
+    PF_GADGET_SHA256="${GADGET_SHA256}" PF_APKTOOL_VERSION="${APKTOOL_VERSION}" \
+    PF_APKTOOL_SHA256="${APKTOOL_SHA256}" PF_BUNDLETOOL="${BUNDLETOOL_PATH}" \
+    PF_OFFLINE="${OFFLINE}" \
     PF_MODE="${MODE}" PF_SCRIPTS="$(_join_sep "${_PF_SCRIPTS[@]}")" PF_BUILTINS="$(_join_sep "${_PF_BUILTINS[@]}")" \
     PF_INTERACTION="${INTERACTION}" PF_BIND="${BIND_ADDR}" \
     PF_PORT="${PORT_FINAL:-${PORT}}" PF_ON_LOAD="${ON_LOAD}" \
     PF_CONNECT_HOST="${CONNECT_HOST}" PF_CONNECT_PORT="${CONNECT_PORT}" \
-    PF_LIB_NAME="${LIB_NAME}" PF_TARGETS="$(_join_sep "${TARGETS[@]}")" \
-    PF_ELF_TARGET="${ELF_TARGET}" PF_ABIS="$(_join_sep "${ABIS_SEL[@]}")" \
+    PF_SCRIPT_DIR="${SCRIPT_DIR_REMOTE}" PF_ON_CHANGE="${ON_CHANGE}" \
+    PF_LIB_NAME="${LIB_NAME}" PF_STEALTH="${STEALTH_MODE}" \
+    PF_WRAPPER_CLASS="${WRAPPER_CLASS}" PF_PROVIDER_CLASS="${PROVIDER_CLASS}" \
+    PF_AUTHORITY="${PROVIDER_AUTHORITY}" PF_NSC_NAME="${NSC_NAME}" \
+    PF_TARGETS="$(_join_sep "${TARGETS[@]}")" \
+    PF_ELF_TARGET="${ELF_TARGET}" PF_ELF_BACKEND="${ELF_BACKEND}" \
+    PF_FAST_ELF="${FAST_ELF}" PF_NO_RES="${NO_RES}" PF_USE_AAPT2="${USE_AAPT2}" \
+    PF_SAME_DEX="${SAME_DEX}" PF_PAGE_ALIGN="${PAGE_ALIGN}" \
+    PF_ABIS="$(_join_sep "${ABIS_SEL[@]}")" \
     PF_COMPRESS="${COMPRESS_MODE}" PF_KS="${KS_PATH}" PF_ALIAS="${KS_ALIAS}" \
     PF_OUT="${OUT_PATH}" PF_DEBUGGABLE="${DEBUGGABLE}" PF_CLEARTEXT="${CLEARTEXT}" \
     PF_USERCERT="${USERCERT}" PF_DO_ADB="${DO_ADB}" PF_ADB_SERIAL="${ADB_SERIAL}" \
+    PF_FROM_DEVICE="${FROM_DEVICE_PKG}" \
     PF_KEEP_WORK="${KEEP_WORK}" \
     python3 - "$file" <<'PY'
 import json, os, sys
@@ -658,10 +1621,16 @@ def arr(name):
     v = env(name)
     return [x for x in v.split('\x1f') if x] if v else []
 p = {
-    'version': 1,
+    'version': 2,
     'apks': arr('PF_APKS'),
+    'from_device': env('PF_FROM_DEVICE'),
     'gadget': env('PF_GADGET'),
     'frida_version': env('PF_FRIDA_VERSION'),
+    'gadget_sha256': env('PF_GADGET_SHA256'),
+    'apktool_version': env('PF_APKTOOL_VERSION'),
+    'apktool_sha256': env('PF_APKTOOL_SHA256'),
+    'bundletool': env('PF_BUNDLETOOL'),
+    'offline': env('PF_OFFLINE') == '1',
     'mode': env('PF_MODE'),
     'scripts': arr('PF_SCRIPTS'),
     'builtins': arr('PF_BUILTINS'),
@@ -671,9 +1640,22 @@ p = {
     'on_load': env('PF_ON_LOAD'),
     'connect_host': env('PF_CONNECT_HOST'),
     'connect_port': env('PF_CONNECT_PORT'),
+    'script_dir': env('PF_SCRIPT_DIR'),
+    'on_change': env('PF_ON_CHANGE'),
+    'stealth': env('PF_STEALTH') == '1',
     'lib_name': env('PF_LIB_NAME'),
+    'class_name': env('PF_WRAPPER_CLASS'),
+    'provider_name': env('PF_PROVIDER_CLASS'),
+    'authority': env('PF_AUTHORITY'),
+    'nsc_name': env('PF_NSC_NAME'),
     'targets': arr('PF_TARGETS'),
     'elf_target': env('PF_ELF_TARGET'),
+    'elf_backend': env('PF_ELF_BACKEND'),
+    'fast_elf': env('PF_FAST_ELF') == '1',
+    'no_res': env('PF_NO_RES') == '1',
+    'use_aapt2': env('PF_USE_AAPT2') == '1',
+    'same_dex': env('PF_SAME_DEX') == '1',
+    'page_align': env('PF_PAGE_ALIGN'),
     'abis': arr('PF_ABIS'),
     'compress': env('PF_COMPRESS'),
     'ks': env('PF_KS'),
@@ -759,8 +1741,19 @@ parse_args() {
             --apk=*) APK_INPUTS+=("${1#*=}"); shift ;;
             --gadget) [ $# -ge 2 ] || die "--gadget needs a value"; GADGET_PATH="$2"; shift 2 ;;
             --gadget=*) GADGET_PATH="${1#*=}"; shift ;;
+            --from-device) [ $# -ge 2 ] || die "--from-device needs a package name"; FROM_DEVICE_PKG="$2"; shift 2 ;;
+            --from-device=*) FROM_DEVICE_PKG="${1#*=}"; shift ;;
             --frida-version) [ $# -ge 2 ] || die "--frida-version needs a value"; FRIDA_VERSION="$2"; shift 2 ;;
             --frida-version=*) FRIDA_VERSION="${1#*=}"; shift ;;
+            --gadget-sha256) [ $# -ge 2 ] || die "--gadget-sha256 needs a value"; GADGET_SHA256="$2"; shift 2 ;;
+            --gadget-sha256=*) GADGET_SHA256="${1#*=}"; shift ;;
+            --apktool-version) [ $# -ge 2 ] || die "--apktool-version needs a value"; APKTOOL_VERSION="$2"; shift 2 ;;
+            --apktool-version=*) APKTOOL_VERSION="${1#*=}"; shift ;;
+            --apktool-sha256) [ $# -ge 2 ] || die "--apktool-sha256 needs a value"; APKTOOL_SHA256="$2"; shift 2 ;;
+            --apktool-sha256=*) APKTOOL_SHA256="${1#*=}"; shift ;;
+            --bundletool) [ $# -ge 2 ] || die "--bundletool needs a value"; BUNDLETOOL_PATH="$2"; shift 2 ;;
+            --bundletool=*) BUNDLETOOL_PATH="${1#*=}"; shift ;;
+            --offline) OFFLINE=1; shift ;;
             --mode) [ $# -ge 2 ] || die "--mode needs a value"; MODE="$2"; shift 2 ;;
             --mode=*) MODE="${1#*=}"; shift ;;
             --scripts) [ $# -ge 2 ] || die "--scripts needs a value"; _csv_append "$2" JS_CLI; shift 2 ;;
@@ -779,16 +1772,39 @@ parse_args() {
             --connect-host=*) CONNECT_HOST="${1#*=}"; shift ;;
             --connect-port) [ $# -ge 2 ] || die "--connect-port needs a value"; CONNECT_PORT="$2"; shift 2 ;;
             --connect-port=*) CONNECT_PORT="${1#*=}"; shift ;;
+            --script-dir) [ $# -ge 2 ] || die "--script-dir needs a value"; SCRIPT_DIR_REMOTE="$2"; INTERACTION="script-directory"; shift 2 ;;
+            --script-dir=*) SCRIPT_DIR_REMOTE="${1#*=}"; INTERACTION="script-directory"; shift ;;
+            --on-change) [ $# -ge 2 ] || die "--on-change needs a value"; ON_CHANGE="$2"; shift 2 ;;
+            --on-change=*) ON_CHANGE="${1#*=}"; shift ;;
             --target) [ $# -ge 2 ] || die "--target needs a value"; parse_targets_value "$2"; shift 2 ;;
             --target=*) parse_targets_value "${1#*=}"; shift ;;
             --elf-target) [ $# -ge 2 ] || die "--elf-target needs a value"; ELF_TARGET="$2"; shift 2 ;;
             --elf-target=*) ELF_TARGET="${1#*=}"; shift ;;
+            --elf-backend) [ $# -ge 2 ] || die "--elf-backend needs a value"; ELF_BACKEND="$2"; shift 2 ;;
+            --elf-backend=*) ELF_BACKEND="${1#*=}"; shift ;;
+            --fast-elf) FAST_ELF=1; shift ;;
+            --no-res) NO_RES=1; shift ;;
+            --use-aapt2) USE_AAPT2=1; shift ;;
+            --same-dex) SAME_DEX=1; shift ;;
+            --page-align) [ $# -ge 2 ] || die "--page-align needs a value"; PAGE_ALIGN="$2"; shift 2 ;;
+            --page-align=*) PAGE_ALIGN="${1#*=}"; shift ;;
             --abis) [ $# -ge 2 ] || die "--abis needs a value"; _csv_append "$2" ABIS_SEL; shift 2 ;;
             --abis=*) _csv_append "${1#*=}" ABIS_SEL; shift ;;
             --compress) [ $# -ge 2 ] || die "--compress needs a value"; COMPRESS_MODE="$2"; shift 2 ;;
             --compress=*) COMPRESS_MODE="${1#*=}"; shift ;;
-            --lib-name) [ $# -ge 2 ] || die "--lib-name needs a value"; normalize_lib_name "$2" || die "Invalid library name: $2 (expected lib*.so with letters/digits/_/-)"; shift 2 ;;
-            --lib-name=*) normalize_lib_name "${1#*=}" || die "Invalid library name: ${1#*=}"; shift ;;
+            --stealth) STEALTH_MODE=1; shift ;;
+            --lib-name) [ $# -ge 2 ] || die "--lib-name needs a value"; normalize_lib_name "$2" || die "Invalid library name: $2 (expected lib*.so with letters/digits/_/-)"; LIB_NAME_EXPLICIT=1; shift 2 ;;
+            --lib-name=*) normalize_lib_name "${1#*=}" || die "Invalid library name: ${1#*=}"; LIB_NAME_EXPLICIT=1; shift ;;
+            --class-name) [ $# -ge 2 ] || die "--class-name needs a value"; WRAPPER_CLASS="$2"; shift 2 ;;
+            --class-name=*) WRAPPER_CLASS="${1#*=}"; shift ;;
+            --provider-name) [ $# -ge 2 ] || die "--provider-name needs a value"; PROVIDER_CLASS="$2"; shift 2 ;;
+            --provider-name=*) PROVIDER_CLASS="${1#*=}"; shift ;;
+            --authority) [ $# -ge 2 ] || die "--authority needs a value"; PROVIDER_AUTHORITY="$2"; shift 2 ;;
+            --authority=*) PROVIDER_AUTHORITY="${1#*=}"; shift ;;
+            --nsc-name) [ $# -ge 2 ] || die "--nsc-name needs a value"; NSC_NAME="$2"; shift 2 ;;
+            --nsc-name=*) NSC_NAME="${1#*=}"; shift ;;
+            --dump-helpers) [ $# -ge 2 ] || die "--dump-helpers needs a directory"; DUMP_HELPERS_DIR="$2"; shift 2 ;;
+            --dump-helpers=*) DUMP_HELPERS_DIR="${1#*=}"; shift ;;
             --ks) [ $# -ge 2 ] || die "--ks needs a value"; KS_PATH="$2"; shift 2 ;;
             --ks=*) KS_PATH="${1#*=}"; shift ;;
             --ks-pass) [ $# -ge 2 ] || die "--ks-pass needs a value"; KS_PASS_SPEC="$2"; shift 2 ;;
@@ -823,13 +1839,54 @@ parse_args() {
     done
 }
 
+resolve_stealth_names() {
+    if [ "$STEALTH_MODE" = 1 ]; then
+        if [ "$LIB_NAME_EXPLICIT" != 1 ] && [ "$LIB_NAME" = "libfrida-gadget.so" ]; then
+            normalize_lib_name "libcore-runtime.so" || true
+        fi
+        EFF_WRAPPER_CLASS="${WRAPPER_CLASS:-CoreAppDelegate}"
+        EFF_PROVIDER_CLASS="${PROVIDER_CLASS:-CoreInitProvider}"
+        EFF_PROVIDER_AUTHORITY="${PROVIDER_AUTHORITY:-__SUFFIX__:coreinit}"
+        EFF_NSC_NAME="${NSC_NAME:-network_sec_cfg}"
+    else
+        EFF_WRAPPER_CLASS="${WRAPPER_CLASS:-FridaApplication}"
+        EFF_PROVIDER_CLASS="${PROVIDER_CLASS:-FridaProvider}"
+        EFF_PROVIDER_AUTHORITY="${PROVIDER_AUTHORITY:-}"
+        EFF_NSC_NAME="${NSC_NAME:-frida_network_security_config}"
+    fi
+}
+
 validate_static_options() {
+    resolve_stealth_names
     normalize_lib_name "$LIB_NAME" || die "Invalid gadget library name: $LIB_NAME (expected lib*.so with letters/digits/_/-)"
+    if [[ ! "$EFF_WRAPPER_CLASS" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        die "Invalid --class-name: $EFF_WRAPPER_CLASS (Java identifier expected)"
+    fi
+    if [[ ! "$EFF_PROVIDER_CLASS" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+        die "Invalid --provider-name: $EFF_PROVIDER_CLASS (Java identifier expected)"
+    fi
+    if [[ ! "$EFF_NSC_NAME" =~ ^[a-z0-9_]+$ ]]; then
+        die "Invalid --nsc-name: $EFF_NSC_NAME (Android resource name: lowercase a-z, 0-9, _)"
+    fi
+    if [ -n "$PROVIDER_AUTHORITY" ] && [[ ! "$PROVIDER_AUTHORITY" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        die "Invalid --authority: $PROVIDER_AUTHORITY"
+    fi
     INTERACTION="${INTERACTION,,}"
     case "$INTERACTION" in
         listen|connect) ;;
-        *) die "Invalid interaction: $INTERACTION (listen|connect)" ;;
+        script-dir|scriptdir|script-directory) INTERACTION="script-directory" ;;
+        *) die "Invalid interaction: $INTERACTION (listen|connect|script-dir)" ;;
     esac
+    if [ "$INTERACTION" = "script-directory" ] && [ -z "$SCRIPT_DIR_REMOTE" ]; then
+        die "--interaction script-dir requires --script-dir PATH"
+    fi
+    if [ -n "$ON_CHANGE" ]; then
+        ON_CHANGE="${ON_CHANGE,,}"
+        case "$ON_CHANGE" in
+            reload|ignore) ;;
+            *) die "Invalid --on-change: $ON_CHANGE (reload|ignore)" ;;
+        esac
+    fi
     ON_LOAD="${ON_LOAD,,}"
     case "$ON_LOAD" in
         wait|resume) ;;
@@ -840,12 +1897,32 @@ validate_static_options() {
         none|gadget|all) ;;
         *) die "Invalid compression mode: $COMPRESS_MODE (none|gadget|all)" ;;
     esac
+    ELF_BACKEND="${ELF_BACKEND,,}"
+    case "$ELF_BACKEND" in
+        auto|patchelf|lief) ;;
+        *) die "Invalid --elf-backend: $ELF_BACKEND (auto|patchelf|lief)" ;;
+    esac
+    PAGE_ALIGN="${PAGE_ALIGN,,}"
+    case "$PAGE_ALIGN" in
+        auto|4|16) ;;
+        *) die "Invalid --page-align: $PAGE_ALIGN (auto|4|16)" ;;
+    esac
+    if [ -n "$APKTOOL_SHA256" ] && [[ ! "$APKTOOL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        die "Invalid --apktool-sha256 (expected 64 hex characters)"
+    fi
+    APKTOOL_SHA256="${APKTOOL_SHA256,,}"
+    if [ -n "$GADGET_SHA256" ] && [[ ! "$GADGET_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+        die "Invalid --gadget-sha256 (expected 64 hex characters)"
+    fi
+    GADGET_SHA256="${GADGET_SHA256,,}"
     if [ -n "$MODE" ]; then
         case "${MODE,,}" in
             listen|normal|n) MODE="listen" ;;
             script|s) MODE="script" ;;
             *) die "Invalid mode: $MODE (listen|script)" ;;
         esac
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        MODE="listen"
     fi
     if [ -n "$PORT" ] && [ "${PORT,,}" != "auto" ]; then
         if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
@@ -860,6 +1937,9 @@ validate_static_options() {
     [ -n "$BIND_ADDR" ] || die "--bind cannot be empty"
     if [ "$DO_ADB" != "" ] && [ "$DO_ADB" != "0" ] && [ "$DO_ADB" != "1" ]; then
         die "Invalid --adb value: $DO_ADB"
+    fi
+    if [ -n "$FROM_DEVICE_PKG" ] && [[ ! "$FROM_DEVICE_PKG" =~ ^[A-Za-z][A-Za-z0-9_.]*$ ]]; then
+        die "Invalid package name for --from-device: $FROM_DEVICE_PKG"
     fi
     # targets
     local t has_elf=0 has_auto=0
@@ -931,68 +2011,144 @@ select_apk() {
     ok "APK: $APK_PATH"
 }
 
+resolve_bundletool() {
+    if [ -n "$BUNDLETOOL_PATH" ]; then
+        BUNDLETOOL_PATH="${BUNDLETOOL_PATH/#\~/$HOME}"
+        [ -f "$BUNDLETOOL_PATH" ] || die "bundletool not found: $BUNDLETOOL_PATH"
+        return 0
+    fi
+    local bt
+    bt=$(command -v bundletool 2>/dev/null || true)
+    if [ -n "$bt" ]; then
+        BUNDLETOOL_PATH="$bt"
+        return 0
+    fi
+    bt=$(find "$PWD" "$CACHE_DIR" -maxdepth 1 -type f -iname 'bundletool*.jar' 2>/dev/null | sort -V | tail -n 1 || true)
+    if [ -n "$bt" ]; then
+        BUNDLETOOL_PATH="$bt"
+        return 0
+    fi
+    return 1
+}
+
+verify_sha256_file() {
+    local file="$1" expected="$2" label="$3"
+    [ -n "$expected" ] || return 0
+    local actual
+    actual=$(sha256sum "$file" | awk '{print $1}')
+    if [ "${actual,,}" != "${expected,,}" ]; then
+        die "SHA-256 verification failed for $label: expected $expected, got $actual"
+    fi
+    ok "SHA-256 verified for $label: $actual"
+}
+
 resolve_apktool() {
-    local j
-    APKTOOL_JAR=$(find "$PWD" -maxdepth 1 -type f -iname 'apktool*.jar' 2>/dev/null | sort -V | tail -n 1 || true)
-    if [ -n "$APKTOOL_JAR" ]; then
-        APKTOOL=(java -jar "$APKTOOL_JAR")
-        APKTOOL_SOURCE="local file: $APKTOOL_JAR"
-        ok "Using apktool: $APKTOOL_JAR"
-        return 0
-    fi
-
-    local cached
-    cached=$(find "$CACHE_DIR" -maxdepth 1 -type f -iname 'apktool_*.jar' 2>/dev/null | sort -V | tail -n 1 || true)
-    if [ -n "$cached" ]; then
-        local cp_to="$PWD/$(basename "$cached")"
-        ln -f "$cached" "$cp_to" 2>/dev/null || cp -f "$cached" "$cp_to" 2>/dev/null || true
-        if [ -f "$cp_to" ]; then
-            APKTOOL_JAR="$cp_to"
-        else
-            APKTOOL_JAR="$cached"
+    local pinned="${APKTOOL_VERSION#v}"
+    if [ -n "$pinned" ]; then
+        local exact_name="apktool_${pinned}.jar"
+        if [ -f "$PWD/$exact_name" ]; then
+            APKTOOL_JAR="$PWD/$exact_name"
+            APKTOOL=(java -jar "$APKTOOL_JAR")
+            APKTOOL_SOURCE="local pinned: $APKTOOL_JAR"
+            ok "Using pinned apktool: $APKTOOL_JAR"
+            return 0
         fi
-        APKTOOL=(java -jar "$APKTOOL_JAR")
-        APKTOOL_SOURCE="cache: $APKTOOL_JAR"
-        ok "Using cached apktool: $(basename "$APKTOOL_JAR")"
-        return 0
+        if [ -f "$CACHE_DIR/$exact_name" ]; then
+            local cp_to="$PWD/$exact_name"
+            ln -f "$CACHE_DIR/$exact_name" "$cp_to" 2>/dev/null || cp -f "$CACHE_DIR/$exact_name" "$cp_to" 2>/dev/null || true
+            if [ -f "$cp_to" ]; then APKTOOL_JAR="$cp_to"; else APKTOOL_JAR="$CACHE_DIR/$exact_name"; fi
+            APKTOOL=(java -jar "$APKTOOL_JAR")
+            APKTOOL_SOURCE="cached pinned: $APKTOOL_JAR"
+            ok "Using cached pinned apktool: $(basename "$APKTOOL_JAR")"
+            return 0
+        fi
+        if [ "$OFFLINE" = 1 ]; then
+            die "--offline set and pinned $exact_name was not found in $PWD or $CACHE_DIR"
+        fi
+    else
+        APKTOOL_JAR=$(find "$PWD" -maxdepth 1 -type f -iname 'apktool*.jar' 2>/dev/null | sort -V | tail -n 1 || true)
+        if [ -n "$APKTOOL_JAR" ]; then
+            APKTOOL=(java -jar "$APKTOOL_JAR")
+            APKTOOL_SOURCE="local file: $APKTOOL_JAR"
+            ok "Using apktool: $APKTOOL_JAR"
+            return 0
+        fi
+
+        local cached
+        cached=$(find "$CACHE_DIR" -maxdepth 1 -type f -iname 'apktool_*.jar' 2>/dev/null | sort -V | tail -n 1 || true)
+        if [ -n "$cached" ]; then
+            local cp_to="$PWD/$(basename "$cached")"
+            ln -f "$cached" "$cp_to" 2>/dev/null || cp -f "$cached" "$cp_to" 2>/dev/null || true
+            if [ -f "$cp_to" ]; then
+                APKTOOL_JAR="$cp_to"
+            else
+                APKTOOL_JAR="$cached"
+            fi
+            APKTOOL=(java -jar "$APKTOOL_JAR")
+            APKTOOL_SOURCE="cache: $APKTOOL_JAR"
+            ok "Using cached apktool: $(basename "$APKTOOL_JAR")"
+            return 0
+        fi
+        if [ "$OFFLINE" = 1 ]; then
+            die "--offline set and no apktool*.jar found in $PWD or $CACHE_DIR"
+        fi
     fi
 
-    # No apktool*.jar in the current folder or cache -> fetch the latest from
+    # No matching apktool*.jar in the current folder or cache -> fetch from
     # https://bitbucket.org/iBotPeaches/apktool/downloads/ (a distro `apktool` in
     # PATH is intentionally NOT used: it is often outdated).
-    info "No apktool*.jar in $PWD - downloading the latest apktool from bitbucket.org/iBotPeaches/apktool/downloads ..."
+    info "Fetching apktool metadata from bitbucket.org/iBotPeaches/apktool/downloads ..."
     local api="https://api.bitbucket.org/2.0/repositories/iBotPeaches/apktool/downloads?pagelen=100"
     if ! curl -fsSL --max-time 60 -H "User-Agent: frida-apk-injector" "$api" -o "$WORK/bb_apktool.json"; then
         die "Could not query the Bitbucket downloads API for apktool. Download apktool manually from https://bitbucket.org/iBotPeaches/apktool/downloads/ and put apktool_*.jar in $PWD"
     fi
-    local url name
-    url=$(python3 - "$WORK/bb_apktool.json" <<'PY'
+    local meta url name api_sha=""
+    meta=$(python3 - "$WORK/bb_apktool.json" "$pinned" <<'PY'
 import json, re, sys
 data = json.load(open(sys.argv[1], encoding='utf-8'))
+pinned = sys.argv[2]
 best = None
 for item in data.get('values', []):
     name = item.get('name', '')
     m = re.match(r'^apktool_(\d+)\.(\d+)\.(\d+)\.jar$', name)
     if not m:
         continue
+    if pinned and name != ('apktool_%s.jar' % pinned):
+        continue
     key = tuple(int(x) for x in m.groups())
     href = item.get('links', {}).get('self', {}).get('href')
+    sha = ''
+    for k in ('sha256', 'hash'):
+        v = item.get(k)
+        if isinstance(v, str) and re.fullmatch(r'[0-9a-fA-F]{64}', v):
+            sha = v.lower()
+            break
     if href and (best is None or key > best[0]):
-        best = (key, name, href)
+        best = (key, name, href, sha)
 if best is None:
     sys.exit(1)
-print(best[2])
+print('%s\t%s\t%s' % (best[1], best[2], best[3]))
 PY
-) || die "Could not determine the latest apktool download URL from the Bitbucket API response"
-    name=$(basename "$url")
+) || die "Could not find ${pinned:+apktool_${pinned}.jar }download URL in Bitbucket API response"
+    IFS=$'\t' read -r name url api_sha <<< "$meta"
     info "Downloading $name ..."
     if ! curl -fsSL --retry 3 --max-time 600 -H "User-Agent: frida-apk-injector" "$url" -o "$PWD/$name"; then
         rm -f "$PWD/$name"
         die "apktool download failed. Download it manually from https://bitbucket.org/iBotPeaches/apktool/downloads/"
     fi
-    if [ "$(head -c 2 "$PWD/$name" | od -An -tx1 | tr -d ' \n')" != "504b" ]; then
+    if [ "$(head -c 2 "$PWD/$name" | od -An -tx1 | tr -d ' \n')" != "504b" ] || ! unzip -tqq "$PWD/$name" >/dev/null 2>&1; then
         rm -f "$PWD/$name"
-        die "Downloaded apktool file is not a JAR/zip archive"
+        die "Downloaded apktool file failed JAR/zip integrity check"
+    fi
+    if [ -n "$APKTOOL_SHA256" ]; then
+        if ! (verify_sha256_file "$PWD/$name" "$APKTOOL_SHA256" "$name"); then
+            rm -f "$PWD/$name"
+            exit 1
+        fi
+    elif [ -n "$api_sha" ]; then
+        verify_sha256_file "$PWD/$name" "$api_sha" "$name"
+    else
+        warn "Bitbucket API did not supply a SHA-256 for $name (zip integrity passed; use --apktool-sha256 to pin)"
     fi
     cp -f "$PWD/$name" "$CACHE_DIR/$name" 2>/dev/null || true
     APKTOOL_JAR="$PWD/$name"
@@ -1120,9 +2276,54 @@ resolve_gadget_source() {
     select_gadget
 }
 
+_record_gh_asset_digests() {
+    local rjson="$1"
+    [ -f "$rjson" ] || return 0
+    local line abi digest
+    while IFS=$'\t' read -r abi digest; do
+        [ -n "$abi" ] && [ -n "$digest" ] && GADGET_ASSET_SHA256[$abi]="$digest"
+    done < <(python3 - "$rjson" <<'PY' 2>/dev/null || true
+import json, re, sys
+tag_to_abi = {'arm64': 'arm64-v8a', 'arm': 'armeabi-v7a', 'x86_64': 'x86_64', 'x86': 'x86'}
+data = json.load(open(sys.argv[1], encoding='utf-8'))
+for a in data.get('assets', []):
+    name = a.get('name', '')
+    m = re.match(r'^frida-gadget-[^-]+-android-(arm64|arm|x86_64|x86)\.so\.xz$', name)
+    if not m:
+        continue
+    dig = a.get('digest') or ''
+    if dig.startswith('sha256:') and re.fullmatch(r'[0-9a-fA-F]{64}', dig[7:]):
+        print('%s\t%s' % (tag_to_abi[m.group(1)], dig[7:].lower()))
+PY
+)
+}
+
 resolve_frida_version() {
+    if [ "$OFFLINE" = 1 ]; then
+        if [ -n "$FRIDA_VERSION" ]; then
+            FRIDA_VERSION="${FRIDA_VERSION#v}"
+            return 0
+        fi
+        local best
+        best=$(find "$CACHE_DIR/gadgets" "$PWD" -maxdepth 1 -type f -name 'frida-gadget-*-android-*.so' 2>/dev/null \
+            | sed -n 's|.*/frida-gadget-\([0-9][0-9.]*\)-android-.*\.so$|\1|p' | sort -V | tail -n 1 || true)
+        if [ -z "$best" ]; then
+            die "--offline set and no cached Frida Gadget found in $CACHE_DIR/gadgets or $PWD (pass --gadget FILE)"
+        fi
+        FRIDA_VERSION="$best"
+        ok "Offline mode: using cached Frida Gadget version $FRIDA_VERSION"
+        return 0
+    fi
+    local rjson="$WORK/gh_release.json" ver=""
+    local curl_args=(-fsSL --max-time 60 -H "User-Agent: frida-apk-injector" -H "Accept: application/vnd.github+json")
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+        curl_args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    fi
     if [ -n "$FRIDA_VERSION" ]; then
         FRIDA_VERSION="${FRIDA_VERSION#v}"
+        if curl "${curl_args[@]}" "https://api.github.com/repos/frida/frida/releases/tags/${FRIDA_VERSION}" -o "$rjson" 2>/dev/null; then
+            _record_gh_asset_digests "$rjson"
+        fi
         return 0
     fi
     local ans="latest"
@@ -1132,14 +2333,12 @@ resolve_frida_version() {
     fi
     if [ -n "$ans" ] && [ "${ans,,}" != "latest" ]; then
         FRIDA_VERSION="${ans#v}"
+        if curl "${curl_args[@]}" "https://api.github.com/repos/frida/frida/releases/tags/${FRIDA_VERSION}" -o "$rjson" 2>/dev/null; then
+            _record_gh_asset_digests "$rjson"
+        fi
         GADGET_DOWNLOAD=1
         ok "Pinned Frida Gadget version: $FRIDA_VERSION"
         return 0
-    fi
-    local rjson="$WORK/gh_release.json" ver=""
-    local curl_args=(-fsSL --max-time 60 -H "User-Agent: frida-apk-injector" -H "Accept: application/vnd.github+json")
-    if [ -n "${GITHUB_TOKEN:-}" ]; then
-        curl_args+=(-H "Authorization: Bearer $GITHUB_TOKEN")
     fi
     if curl "${curl_args[@]}" "https://api.github.com/repos/frida/frida/releases/latest" -o "$rjson" 2>/dev/null; then
         ver=$(python3 - "$rjson" <<'PY' 2>/dev/null || true
@@ -1147,6 +2346,7 @@ import json, sys
 print(json.load(open(sys.argv[1], encoding='utf-8')).get('tag_name', ''))
 PY
 )
+        _record_gh_asset_digests "$rjson"
     fi
     if [ -z "$ver" ]; then
         warn "Could not query the GitHub API for the latest Frida release."
@@ -1183,6 +2383,9 @@ ensure_gadget_file() {
         ok "Using cached gadget: $fname [$abi]"
         return 0
     fi
+    if [ "$OFFLINE" = 1 ]; then
+        die "--offline set and $fname is not cached in $CACHE_DIR/gadgets or present in $PWD"
+    fi
     url="https://github.com/frida/frida/releases/download/${FRIDA_VERSION}/frida-gadget-${FRIDA_VERSION}-android-${atag}.so.xz"
     tmp="$WORK/dl-${atag}.so.xz"
     info "Downloading $fname ..."
@@ -1194,9 +2397,29 @@ ensure_gadget_file() {
         rm -f "$tmp"
         die "Gadget download failed for $abi ($url)"
     fi
+    if ! xz -t "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        die "Downloaded gadget archive failed xz integrity check for $fname"
+    fi
+    local api_dig="${GADGET_ASSET_SHA256[$abi]:-}"
+    if [ -n "$api_dig" ]; then
+        verify_sha256_file "$tmp" "$api_dig" "$fname.xz"
+    elif [ -z "$GADGET_SHA256" ]; then
+        warn "GitHub API did not supply a SHA-256 digest for $fname.xz (xz integrity passed; use --gadget-sha256 to pin)"
+    fi
     if ! xz -dc "$tmp" > "$PWD/$fname"; then
         rm -f "$tmp" "$PWD/$fname"
         die "xz decompression failed for $fname"
+    fi
+    if [ -n "$GADGET_SHA256" ]; then
+        local xz_sha so_sha
+        xz_sha=$(sha256sum "$tmp" | awk '{print $1}')
+        so_sha=$(sha256sum "$PWD/$fname" | awk '{print $1}')
+        if [ "$xz_sha" != "$GADGET_SHA256" ] && [ "$so_sha" != "$GADGET_SHA256" ]; then
+            rm -f "$tmp" "$PWD/$fname"
+            die "SHA-256 verification failed for $fname (expected $GADGET_SHA256, got xz=$xz_sha so=$so_sha)"
+        fi
+        ok "SHA-256 verified for $fname"
     fi
     rm -f "$tmp"
     chmod +r "$PWD/$fname"
@@ -1768,10 +2991,14 @@ _join_comma() {
 }
 
 adv_state_stealth() {
+    local st=""
+    [ "$STEALTH_MODE" = 1 ] && st=", stealth"
     if [ "$INTERACTION" = "connect" ]; then
-        printf 'lib=%s, connect %s:%s, on_load=%s' "$LIB_NAME" "${CONNECT_HOST:-<host>}" "$CONNECT_PORT" "$ON_LOAD"
+        printf 'lib=%s, connect %s:%s, on_load=%s%s' "$LIB_NAME" "${CONNECT_HOST:-<host>}" "$CONNECT_PORT" "$ON_LOAD" "$st"
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        printf 'lib=%s, script-dir=%s%s%s' "$LIB_NAME" "${SCRIPT_DIR_REMOTE:-<path>}" "${ON_CHANGE:+, on_change=$ON_CHANGE}" "$st"
     else
-        printf 'lib=%s, listen %s:%s, on_load=%s' "$LIB_NAME" "$BIND_ADDR" "${PORT_FINAL:-${PORT:-27043}}" "$ON_LOAD"
+        printf 'lib=%s, listen %s:%s, on_load=%s%s' "$LIB_NAME" "$BIND_ADDR" "${PORT_FINAL:-${PORT:-27043}}" "$ON_LOAD" "$st"
     fi
 }
 
@@ -1818,8 +3045,18 @@ adv_group_stealth() {
     fi
     local cur_int=1
     [ "$INTERACTION" = connect ] && cur_int=2
-    read_answer "Interaction: 1) listen (app listens, you connect)  2) connect (app connects back to you)" "$cur_int"
-    if [ "$REPLY" = "2" ] || [ "${REPLY,,}" = connect ]; then
+    [ "$INTERACTION" = script-directory ] && cur_int=3
+    read_answer "Interaction: 1) listen  2) connect (connect-back)  3) script-dir (live reload)" "$cur_int"
+    if [ "$REPLY" = "3" ] || [ "${REPLY,,}" = "script-dir" ] || [ "${REPLY,,}" = "script-directory" ]; then
+        INTERACTION="script-directory"
+        read_answer "Remote script directory on device" "${SCRIPT_DIR_REMOTE:-/data/local/tmp/frida-scripts}"
+        SCRIPT_DIR_REMOTE="$REPLY"
+        read_answer "on_change: reload or ignore" "${ON_CHANGE:-reload}"
+        case "${REPLY,,}" in
+            reload|ignore) ON_CHANGE="${REPLY,,}" ;;
+            *) warn "Invalid on_change '$REPLY' - keeping ${ON_CHANGE:-default}" ;;
+        esac
+    elif [ "$REPLY" = "2" ] || [ "${REPLY,,}" = connect ]; then
         INTERACTION="connect"
         read_answer "Host to connect back to (your IP / hostname)" "${CONNECT_HOST:-10.0.2.2}"
         CONNECT_HOST="$REPLY"
@@ -1854,6 +3091,14 @@ adv_group_stealth() {
         wait|resume) ON_LOAD="${REPLY,,}" ;;
         *) warn "Invalid on_load '$REPLY' - keeping $ON_LOAD" ;;
     esac
+    local sdef="N"
+    [ "$STEALTH_MODE" = 1 ] && sdef="Y"
+    if ask_yn "Enable --stealth harmless defaults for wrapper/provider/authority/NSC names?" "$sdef"; then
+        STEALTH_MODE=1
+    else
+        STEALTH_MODE=0
+    fi
+    resolve_stealth_names
     ok "Stealth/gadget config: $(adv_state_stealth)"
 }
 
@@ -1896,6 +3141,18 @@ adv_group_targets() {
             ELF_TARGET=""
         else
             ELF_TARGET="$(basename "$REPLY")"
+        fi
+        read_answer "ELF backend (auto | patchelf | lief)" "$ELF_BACKEND"
+        case "${REPLY,,}" in
+            auto|patchelf|lief) ELF_BACKEND="${REPLY,,}" ;;
+            *) warn "Invalid backend '$REPLY' - keeping $ELF_BACKEND" ;;
+        esac
+        local fdef="N"
+        [ "$FAST_ELF" = 1 ] && fdef="Y"
+        if ask_yn "Enable --fast-elf (skip apktool via direct ZIP + binary AXML patch)?" "$fdef"; then
+            FAST_ELF=1
+        else
+            FAST_ELF=0
         fi
     fi
     ok "Injection target: $(adv_state_targets)"
@@ -1961,7 +3218,19 @@ adv_group_abis() {
         3|all|a) COMPRESS_MODE="all" ;;
         *) warn "Invalid choice '$REPLY' - keeping $COMPRESS_MODE" ;;
     esac
-    ok "ABIs/compression: $(adv_state_abis)"
+    read_answer "zipalign page alignment: auto (16 KB if supported) | 16 | 4" "$PAGE_ALIGN"
+    case "${REPLY,,}" in
+        auto|16|4) PAGE_ALIGN="${REPLY,,}" ;;
+        *) warn "Invalid choice '$REPLY' - keeping $PAGE_ALIGN" ;;
+    esac
+    if [ "$PAGE_ALIGN" = "auto" ]; then
+        if [ "$ZIPALIGN_HAS_P" = 1 ]; then PAGE_ALIGN_FINAL="16"; else PAGE_ALIGN_FINAL="4"; fi
+    elif [ "$PAGE_ALIGN" = "16" ] && [ "$ZIPALIGN_HAS_P" = 1 ]; then
+        PAGE_ALIGN_FINAL="16"
+    else
+        PAGE_ALIGN_FINAL="4"
+    fi
+    ok "ABIs/compression: $(adv_state_abis), page-align=${PAGE_ALIGN_FINAL} KB"
 }
 
 adv_group_flags() {
@@ -2084,9 +3353,11 @@ print_summary() {
     fi
     if [ -n "$OUT_PATH" ]; then output_line="$OUT_PATH"; else output_line="$PWD/<name>-frida-${MODE}.<ext>"; fi
     if [ "$MODE" = "script" ]; then
-        gadget_line+=" | embedded script auto-load | lib=$LIB_NAME (loadLibrary(\"$LIB_LOAD_NAME\"))"
+        gadget_line+=" | embedded script auto-load${ON_CHANGE:+ (on_change=$ON_CHANGE)} | lib=$LIB_NAME (loadLibrary(\"$LIB_LOAD_NAME\"))"
     elif [ "$INTERACTION" = "connect" ]; then
         gadget_line+=" | connect ${CONNECT_HOST:-<host>}:${CONNECT_PORT}, on_load=$ON_LOAD | lib=$LIB_NAME (loadLibrary(\"$LIB_LOAD_NAME\"))"
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        gadget_line+=" | script-directory ${SCRIPT_DIR_REMOTE}${ON_CHANGE:+ (on_change=$ON_CHANGE)} | lib=$LIB_NAME"
     else
         gadget_line+=" | listen ${BIND_ADDR}:${PORT_FINAL:-${PORT:-27043}}, on_load=$ON_LOAD | lib=$LIB_NAME (loadLibrary(\"$LIB_LOAD_NAME\"))"
     fi
@@ -2099,12 +3370,15 @@ print_summary() {
         for f in "${JS_FILES[@]}"; do printf '               - %s\n' "$f" >&2; done
     fi
     printf '  Gadget     : %s\n' "$gadget_line" >&2
-    printf '  Targets    : %s\n' "$target_line" >&2
+    printf '  Targets    : %s%s%s\n' "$target_line" "${FAST_ELF:+ [fast-elf]}" "${ELF_BACKEND:+ (elf-backend=$ELF_BACKEND)}" >&2
+    if [ "$STEALTH_MODE" = 1 ] || [ -n "$WRAPPER_CLASS" ] || [ -n "$PROVIDER_CLASS" ] || [ -n "$NSC_NAME" ]; then
+        printf '  Naming     : wrapper=%s, provider=%s, nsc=%s\n' "$EFF_WRAPPER_CLASS" "$EFF_PROVIDER_CLASS" "$EFF_NSC_NAME" >&2
+    fi
     printf '  ABIs       : %s\n' "$abis_line" >&2
-    printf '  Compression: %s\n' "$compress_line" >&2
-    printf '  Manifest   : extractNativeLibs=true; flags=%s\n' "$flags_line" >&2
+    printf '  Compression: %s | page-align=%s KB\n' "$compress_line" "$PAGE_ALIGN_FINAL" >&2
+    printf '  Manifest   : extractNativeLibs=true; flags=%s%s%s\n' "$flags_line" "$([ "$NO_RES" = 1 ] && printf ' [no-res]' || true)" "$([ "$SAME_DEX" = 1 ] && printf ' [same-dex]' || printf ' [smali_classesN]')" >&2
     printf '  Keystore   : %s\n' "$ks_line" >&2
-    printf '  adb        : %s\n' "$adb_line" >&2
+    printf '  adb        : %s%s\n' "$adb_line" "$([ "$OFFLINE" = 1 ] && printf ' | offline=on' || true)" >&2
     printf '  Work dir   : %s (keep=%s)\n' "$WORK" "$KEEP_WORK" >&2
     printf '  Log        : %s\n' "${LOG_FILE:-(disabled)}" >&2
     printf '%s==============================================%s\n' "$C_BOLD" "$C_RESET" >&2
@@ -2416,17 +3690,30 @@ choose_keystore() {
 write_patch_helper() {
     cat > "$WORK/patch_dec.py" <<'PY'
 #!/usr/bin/env python3
-"""Manifest + smali patcher for frida_apk_injector.sh.
+"""Manifest + smali patcher for frida_apk_injector.sh (v2.1).
 
-Targets: launcher <clinit>, wrapper Application class, generated ContentProvider.
-Also cleans up a previous injection (so re-injection is idempotent), sets
-android:extractNativeLibs="true" and the optional pentest manifest flags.
+Features:
+  - Parses AndroidManifest.xml with xml.etree.ElementTree (preserves namespaces,
+    handles multiline tags, comments, and custom attribute ordering)
+  - Supports configurable/stealth wrapper, provider, authority, and NSC names
+  - Cleans up both configured and legacy FridaApplication/FridaProvider entries
+  - Places generated classes in a new smali_classesN/ dir by default to avoid
+    65K DEX method-limit overflow (opt out with --same-dex)
+  - Strips `final` modifier from wrapped Application subclasses when present
+  - Merges existing res/xml/*.xml network_security_config instead of overwriting
+    domain-specific rules
 """
 import argparse
 import glob
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
+
+ANDROID_NS = 'http://schemas.android.com/apk/res/android'
+ANDROID_KEY = '{%s}' % ANDROID_NS
+LEGACY_WRAPPERS = {'FridaApplication'}
+LEGACY_PROVIDERS = {'FridaProvider'}
 
 
 def fail(msg):
@@ -2434,30 +3721,30 @@ def fail(msg):
     sys.exit(1)
 
 
-ap = argparse.ArgumentParser()
-ap.add_argument('dec')
-ap.add_argument('--lib', required=True, help='loadLibrary name, e.g. frida-gadget')
-ap.add_argument('--targets', default='')
-ap.add_argument('--flags', default='')
-ap.add_argument('--wrapper-class', default='FridaApplication')
-ap.add_argument('--provider-class', default='FridaProvider')
-args = ap.parse_args()
-
-dec = args.dec
-xml_path = os.path.join(dec, 'AndroidManifest.xml')
-if not os.path.isfile(xml_path):
-    fail('AndroidManifest.xml not found')
-xml = open(xml_path, encoding='utf-8').read()
-
-pm = re.search(r'<manifest\b[^>]*\bpackage="([^"]+)"', xml)
-if not pm:
-    fail('package attribute not found in AndroidManifest.xml')
-pkg = pm.group(1)
-flags = set(x.strip() for x in args.flags.split(',') if x.strip())
-actions = []
+def parse_xml_preserving_ns(path):
+    ns_map = {}
+    for _event, elem in ET.iterparse(path, events=('start-ns',)):
+        prefix, uri = elem
+        if uri not in ns_map:
+            ns_map[uri] = prefix
+    # Ensure android namespace is registered with prefix 'android' if absent
+    if ANDROID_NS not in ns_map:
+        ns_map[ANDROID_NS] = 'android'
+    for uri, prefix in ns_map.items():
+        ET.register_namespace(prefix, uri)
+    tree = ET.parse(path)
+    return tree
 
 
-def resolve(name):
+def a_get(elem, name):
+    return elem.attrib.get(ANDROID_KEY + name)
+
+
+def a_set(elem, name, value):
+    elem.attrib[ANDROID_KEY + name] = value
+
+
+def resolve(pkg, name):
     if not name:
         return name
     if name.startswith('.'):
@@ -2471,14 +3758,14 @@ def cls_rel(full):
     return full.replace('.', '/') + '.smali'
 
 
-def smali_roots():
+def smali_roots(dec):
     return [d for d in sorted(glob.glob(os.path.join(dec, 'smali*'))) if os.path.isdir(d)]
 
 
-def remove_smali_class(full):
+def remove_smali_class(dec, full):
     removed = False
     rel = cls_rel(full)
-    for d in smali_roots():
+    for d in smali_roots(dec):
         p = os.path.join(d, rel)
         if os.path.isfile(p):
             os.remove(p)
@@ -2486,8 +3773,8 @@ def remove_smali_class(full):
     return removed
 
 
-def find_smali_root(rel=None):
-    roots = smali_roots()
+def find_smali_root(dec, rel=None):
+    roots = smali_roots(dec)
     if rel:
         for d in roots:
             if os.path.isfile(os.path.join(d, rel)):
@@ -2499,352 +3786,463 @@ def find_smali_root(rel=None):
     return d, False
 
 
-def app_tag_match():
-    return re.search(r'<application\b[^>]*>', xml)
+def target_gen_smali_root(dec, same_dex=False):
+    if same_dex:
+        root, _ = find_smali_root(dec)
+        return root
+    max_idx = 0
+    for d in smali_roots(dec):
+        base = os.path.basename(d)
+        if base == 'smali':
+            max_idx = max(max_idx, 1)
+        else:
+            m = re.match(r'^smali_classes(\d+)$', base)
+            if m:
+                max_idx = max(max_idx, int(m.group(1)))
+    next_idx = 2 if max_idx == 1 else (max_idx + 1 if max_idx > 1 else 1)
+    name = 'smali' if next_idx == 1 else ('smali_classes%d' % next_idx)
+    out = os.path.join(dec, name)
+    os.makedirs(out, exist_ok=True)
+    return out
 
 
-def get_attr(tag, name):
-    m = re.search(r'\bandroid:%s\s*=\s*"([^"]*)"' % re.escape(name), tag)
-    return m.group(1) if m else None
-
-
-def set_attr(tag, name, value):
-    pat = r'(\bandroid:%s\s*=\s*")[^"]*(")' % re.escape(name)
-    if re.search(pat, tag):
-        return re.sub(pat, lambda mm: mm.group(1) + value + mm.group(2), tag, count=1)
-    return tag[:-1] + ' android:%s="%s">' % (name, value)
-
-
-# ---- 1. cleanup a previous injection (idempotent re-injection) ------------
-m = app_tag_match()
-if not m:
-    fail('no <application> element in AndroidManifest.xml')
-app_tag = m.group(0)
-app_name = get_attr(app_tag, 'name')
-if app_name and resolve(app_name).rsplit('.', 1)[-1] == args.wrapper_class:
-    full = resolve(app_name)
-    super_cls = 'android.app.Application'
+def strip_final_from_class(dec, full, actions):
     rel = cls_rel(full)
-    removed = False
-    for d in smali_roots():
-        p = os.path.join(d, rel)
-        if os.path.isfile(p):
-            t = open(p, encoding='utf-8', errors='replace').read()
-            sm = re.search(r'(?m)^\.super\s+L([^;]+);\s*$', t)
-            if sm:
-                super_cls = sm.group(1).replace('/', '.')
-            os.remove(p)
-            removed = True
-            break
-    new_tag = set_attr(app_tag, 'name', super_cls)
-    xml = xml[:m.start()] + new_tag + xml[m.end():]
-    actions.append('removed previous %s wrapper (original app: %s)' % (args.wrapper_class, super_cls))
-    app_name = super_cls
+    root, found = find_smali_root(dec, rel)
+    if not found:
+        return
+    path = os.path.join(root, rel)
+    text = open(path, encoding='utf-8', errors='replace').read()
+    lines = text.splitlines(True)
+    for idx, line in enumerate(lines):
+        if line.lstrip().startswith('.class '):
+            if re.search(r'\bfinal\b', line):
+                new_line = re.sub(r'\s+\bfinal\b', '', line, count=1)
+                lines[idx] = new_line
+                with open(path, 'w', encoding='utf-8') as fh:
+                    fh.writelines(lines)
+                actions.append('stripped final modifier from %s' % full)
+            return
 
-prov_full = pkg + '.' + args.provider_class
-prov_pat = re.compile(
-    r'[ \t]*<provider\b(?=[^>]*\bandroid:name="(?:'
-    + re.escape(prov_full) + '|' + re.escape('.' + args.provider_class)
-    + r')")(?:[^>]*/>|[^>]*>.*?</provider>)[ \t]*\n?',
-    re.S)
-if prov_pat.search(xml):
-    xml = prov_pat.sub('', xml)
-    actions.append('removed previous %s provider' % args.provider_class)
-if remove_smali_class(prov_full):
-    actions.append('removed previous %s smali' % args.provider_class)
 
-# ---- 2. locate the launcher activity --------------------------------------
-launcher = None
-for mm in re.finditer(r'<(activity|activity-alias)\b([^>]*)>(.*?)</\1>', xml, re.S):
-    kind, attrs, body = mm.groups()
-    if 'android.intent.action.MAIN' not in body or 'android.intent.category.LAUNCHER' not in body:
-        continue
-    nm = re.search(r'\bandroid:targetActivity\s*=\s*"([^"]+)"', attrs) or \
-         re.search(r'\bandroid:name\s*=\s*"([^"]+)"', attrs)
-    if not nm:
-        continue
-    launcher = resolve(nm.group(1))
-    break
-
-# ---- 3. manifest flags ----------------------------------------------------
-m = app_tag_match()
-if not m:
-    fail('no <application> element in AndroidManifest.xml')
-tag = m.group(0)
-tag = set_attr(tag, 'extractNativeLibs', 'true')
-if 'debuggable' in flags:
-    tag = set_attr(tag, 'debuggable', 'true')
-if 'cleartext' in flags:
-    tag = set_attr(tag, 'usesCleartextTraffic', 'true')
-if 'userca' in flags:
-    existing_nsc = get_attr(tag, 'networkSecurityConfig')
-    if existing_nsc and existing_nsc != '@xml/frida_network_security_config':
-        actions.append('replaced existing networkSecurityConfig (%s)' % existing_nsc)
-    tag = set_attr(tag, 'networkSecurityConfig', '@xml/frida_network_security_config')
-xml = xml[:m.start()] + tag + xml[m.end():]
-if 'userca' in flags:
+def merge_or_write_nsc(dec, app_el, nsc_name, actions):
     res_xml = os.path.join(dec, 'res', 'xml')
     os.makedirs(res_xml, exist_ok=True)
-    with open(os.path.join(res_xml, 'frida_network_security_config.xml'), 'w', encoding='utf-8') as fh:
-        fh.write('<?xml version="1.0" encoding="utf-8"?>\n'
-                 '<network-security-config>\n'
-                 '    <base-config cleartextTrafficPermitted="true">\n'
-                 '        <trust-anchors>\n'
-                 '            <certificates src="system" />\n'
-                 '            <certificates src="user" />\n'
-                 '        </trust-anchors>\n'
-                 '    </base-config>\n'
-                 '</network-security-config>\n')
-    actions.append('wrote res/xml/frida_network_security_config.xml (user CAs trusted)')
-
-# ---- 4. resolve targets ---------------------------------------------------
-targets = [t.strip() for t in args.targets.split(',') if t.strip()]
-if not targets:
-    targets = ['launcher']
-if 'auto' in targets:
-    targets = ['launcher'] if launcher else ['application']
-active = []
-for t in targets:
-    if t in ('launcher', 'application', 'provider') and t not in active:
-        active.append(t)
-
-orig_app = resolve(app_name) if app_name else 'android.app.Application'
-
-# ---- 5. wrapper Application ------------------------------------------------
-wrapper_full = pkg + '.' + args.wrapper_class
-if 'application' in active:
-    super_desc = orig_app.replace('.', '/')
-    cls_desc = wrapper_full.replace('.', '/')
-    smali = (
-        '.class public L%s;\n'
-        '.super L%s;\n'
-        '\n'
-        '.method public constructor <init>()V\n'
-        '    .locals 0\n'
-        '\n'
-        '    invoke-direct {p0}, L%s;-><init>()V\n'
-        '\n'
-        '    return-void\n'
-        '.end method\n'
-        '\n'
-        '.method protected attachBaseContext(Landroid/content/Context;)V\n'
-        '    .locals 1\n'
-        '\n'
-        '    :try_start_fg\n'
-        '    const-string v0, "%s"\n'
-        '\n'
-        '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
-        '    :try_end_fg\n'
-        '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n'
-        '\n'
-        '    goto :goto_fg\n'
-        '\n'
-        '    :catch_fg\n'
-        '    move-exception v0\n'
-        '\n'
-        '    :goto_fg\n'
-        '    invoke-super {p0, p1}, L%s;->attachBaseContext(Landroid/content/Context;)V\n'
-        '\n'
-        '    return-void\n'
-        '.end method\n'
-    ) % (cls_desc, super_desc, super_desc, args.lib, super_desc)
-    root, _ = find_smali_root()
-    out = os.path.join(root, cls_rel(wrapper_full))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    with open(out, 'w', encoding='utf-8') as fh:
-        fh.write(smali)
-    m = app_tag_match()
-    new_tag = set_attr(m.group(0), 'name', wrapper_full)
-    xml = xml[:m.start()] + new_tag + xml[m.end():]
-    actions.append('generated %s (extends %s, loads "%s" in attachBaseContext)' % (
-        wrapper_full, orig_app, args.lib))
-
-# ---- 6. ContentProvider ---------------------------------------------------
-if 'provider' in active:
-    cls_desc = prov_full.replace('.', '/')
-    smali = (
-        '.class public L%s;\n'
-        '.super Landroid/content/ContentProvider;\n'
-        '\n'
-        '.method public constructor <init>()V\n'
-        '    .locals 1\n'
-        '\n'
-        '    invoke-direct {p0}, Landroid/content/ContentProvider;-><init>()V\n'
-        '\n'
-        '    :try_start_fg\n'
-        '    const-string v0, "%s"\n'
-        '\n'
-        '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
-        '    :try_end_fg\n'
-        '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n'
-        '\n'
-        '    goto :goto_fg\n'
-        '\n'
-        '    :catch_fg\n'
-        '    move-exception v0\n'
-        '\n'
-        '    :goto_fg\n'
-        '    return-void\n'
-        '.end method\n'
-        '\n'
-        '.method public onCreate()Z\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x1\n'
-        '\n'
-        '    return v0\n'
-        '.end method\n'
-        '\n'
-        '.method public query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x0\n'
-        '\n'
-        '    return-object v0\n'
-        '.end method\n'
-        '\n'
-        '.method public getType(Landroid/net/Uri;)Ljava/lang/String;\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x0\n'
-        '\n'
-        '    return-object v0\n'
-        '.end method\n'
-        '\n'
-        '.method public insert(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x0\n'
-        '\n'
-        '    return-object v0\n'
-        '.end method\n'
-        '\n'
-        '.method public delete(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x0\n'
-        '\n'
-        '    return v0\n'
-        '.end method\n'
-        '\n'
-        '.method public update(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I\n'
-        '    .locals 1\n'
-        '\n'
-        '    const/4 v0, 0x0\n'
-        '\n'
-        '    return v0\n'
-        '.end method\n'
-    ) % (cls_desc, args.lib)
-    root, _ = find_smali_root()
-    out = os.path.join(root, cls_rel(prov_full))
-    os.makedirs(os.path.dirname(out), exist_ok=True)
-    with open(out, 'w', encoding='utf-8') as fh:
-        fh.write(smali)
-    authority = pkg + '.fridainject'
-    provider_el = '        <provider android:name="%s" android:authorities="%s" android:exported="false"/>' % (
-        prov_full, authority)
-    m = app_tag_match()
-    xml = xml[:m.end()] + '\n' + provider_el + xml[m.end():]
-    actions.append('generated %s provider (authorities=%s, loads "%s" in constructor)' % (
-        prov_full, authority, args.lib))
-
-# ---- 7. launcher <clinit> -------------------------------------------------
-if 'launcher' in active:
-    if not launcher:
-        fail('no MAIN/LAUNCHER activity found in AndroidManifest.xml (use --target application/provider/auto)')
-    rel = cls_rel(launcher)
-    root, found_ok = find_smali_root(rel)
-    if not found_ok:
-        fail('smali for launcher activity %s not found (looked for %s in smali*)' % (launcher, rel))
-    path = os.path.join(root, rel)
-    text = open(path, encoding='utf-8').read()
-    clinit_re = re.compile(r'(?m)^\.method\s+static\s+constructor\s+<clinit>\(\)V\s*$')
-    already = re.search(
-        r'const-string[^\n]*"%s"[\s\S]{0,240}?loadLibrary' % re.escape(args.lib), text)
-    if already:
-        actions.append('launcher %s <clinit> already loads "%s" (skipped)' % (launcher, args.lib))
-    else:
-        m = clinit_re.search(text)
-        suffix = 'fg'
-        n = 0
-        if m:
-            end_m = re.search(r'(?m)^\.end method\s*$', text[m.end():])
-            if not end_m:
-                fail('malformed smali: <clinit> has no .end method')
-            start = m.start()
-            end = m.end() + end_m.end()
-            block = text[start:end]
-            while (':try_start_' + suffix) in block:
-                n += 1
-                suffix = 'fg%d' % n
-
-            snippet = (
-                '    :try_start_%s\n'
-                '    const-string v0, "%s"\n\n'
-                '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
-                '    :try_end_%s\n'
-                '    .catch Ljava/lang/Throwable; {:try_start_%s .. :try_end_%s} :catch_%s\n\n'
-                '    goto :goto_%s\n\n'
-                '    :catch_%s\n'
-                '    move-exception v1\n\n'
-                '    :goto_%s\n'
-            ) % (suffix, args.lib, suffix, suffix, suffix, suffix, suffix, suffix, suffix)
-
-            reg_m = re.search(r'(?m)^(\s*\.(?:locals|registers))\s+(\d+)\s*$', block)
-            if reg_m and int(reg_m.group(2)) < 2:
-                block = block[:reg_m.start()] + reg_m.group(1) + ' 2' + block[reg_m.end():]
-
-            lines = block.split('\n')
-            insert_at = None
-            for idx in range(1, len(lines)):
-                st = lines[idx].strip()
-                if not st or st.startswith('.') or st.startswith('#') or st.startswith(':'):
-                    continue
-                insert_at = idx
-                break
-            if insert_at is None:
-                ret = block.rfind('return-void')
-                if ret == -1:
-                    fail('existing <clinit> has no instruction to insert before')
-                ls = block.rfind('\n', 0, ret) + 1
-                block = block[:ls] + snippet + block[ls:]
+    existing_ref = a_get(app_el, 'networkSecurityConfig')
+    existing_file = None
+    if existing_ref and existing_ref.startswith('@xml/'):
+        res_name = existing_ref[len('@xml/'):]
+        cand = os.path.join(res_xml, res_name + '.xml')
+        if os.path.isfile(cand):
+            existing_file = cand
+    if existing_file:
+        try:
+            nsc_tree = ET.parse(existing_file)
+            nsc_root = nsc_tree.getroot()
+            base_cfg = nsc_root.find('base-config')
+            if base_cfg is None:
+                base_cfg = ET.Element('base-config', {'cleartextTrafficPermitted': 'true'})
+                nsc_root.insert(0, base_cfg)
             else:
-                head = '\n'.join(lines[:insert_at])
-                tail = '\n'.join(lines[insert_at:])
-                block = head + '\n' + snippet + tail
-            text = text[:start] + block + text[end:]
-            action = 'patched existing <clinit>'
+                base_cfg.attrib['cleartextTrafficPermitted'] = 'true'
+            ta = base_cfg.find('trust-anchors')
+            if ta is None:
+                ta = ET.SubElement(base_cfg, 'trust-anchors')
+            srcs = {c.attrib.get('src') for c in ta.findall('certificates')}
+            if 'system' not in srcs:
+                ET.SubElement(ta, 'certificates', {'src': 'system'})
+            if 'user' not in srcs:
+                ET.SubElement(ta, 'certificates', {'src': 'user'})
+            try:
+                ET.indent(nsc_tree, space='    ')
+            except Exception:
+                pass
+            nsc_tree.write(existing_file, encoding='utf-8', xml_declaration=True)
+            actions.append('merged user CAs into existing %s (preserved domain configs)' % existing_ref)
+            return
+        except Exception as e:
+            actions.append('could not parse existing %s (%s); writing fresh @xml/%s' % (existing_ref, e, nsc_name))
+
+    a_set(app_el, 'networkSecurityConfig', '@xml/' + nsc_name)
+    out_path = os.path.join(res_xml, nsc_name + '.xml')
+    with open(out_path, 'w', encoding='utf-8') as fh:
+        fh.write(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<network-security-config>\n'
+            '    <base-config cleartextTrafficPermitted="true">\n'
+            '        <trust-anchors>\n'
+            '            <certificates src="system" />\n'
+            '            <certificates src="user" />\n'
+            '        </trust-anchors>\n'
+            '    </base-config>\n'
+            '</network-security-config>\n'
+        )
+    if existing_ref and existing_ref != '@xml/' + nsc_name:
+        actions.append('replaced existing networkSecurityConfig (%s) with @xml/%s' % (existing_ref, nsc_name))
+    else:
+        actions.append('wrote res/xml/%s.xml (user CAs trusted)' % nsc_name)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('dec')
+    ap.add_argument('--lib', required=True, help='loadLibrary name, e.g. frida-gadget')
+    ap.add_argument('--targets', default='')
+    ap.add_argument('--flags', default='')
+    ap.add_argument('--wrapper-class', default='FridaApplication')
+    ap.add_argument('--provider-class', default='FridaProvider')
+    ap.add_argument('--authority', default='', help='explicit authority or __SUFFIX__:name')
+    ap.add_argument('--nsc-name', default='frida_network_security_config')
+    ap.add_argument('--same-dex', action='store_true')
+    args = ap.parse_args()
+
+    dec = args.dec
+    xml_path = os.path.join(dec, 'AndroidManifest.xml')
+    if not os.path.isfile(xml_path):
+        fail('AndroidManifest.xml not found')
+
+    try:
+        tree = parse_xml_preserving_ns(xml_path)
+    except Exception as e:
+        fail('failed to parse AndroidManifest.xml: %s' % e)
+    root = tree.getroot()
+    pkg = root.attrib.get('package')
+    if not pkg:
+        fail('package attribute not found in AndroidManifest.xml')
+
+    app_el = root.find('application')
+    if app_el is None:
+        fail('no <application> element in AndroidManifest.xml')
+
+    flags = set(x.strip() for x in args.flags.split(',') if x.strip())
+    actions = []
+    wrapper_names = LEGACY_WRAPPERS | {args.wrapper_class}
+    provider_names = LEGACY_PROVIDERS | {args.provider_class}
+
+    # ---- 1. cleanup a previous injection (idempotent re-injection) --------
+    app_name = a_get(app_el, 'name')
+    if app_name and resolve(pkg, app_name).rsplit('.', 1)[-1] in wrapper_names:
+        full = resolve(pkg, app_name)
+        super_cls = 'android.app.Application'
+        rel = cls_rel(full)
+        for d in smali_roots(dec):
+            p = os.path.join(d, rel)
+            if os.path.isfile(p):
+                t = open(p, encoding='utf-8', errors='replace').read()
+                sm = re.search(r'(?m)^\.super\s+L([^;]+);\s*$', t)
+                if sm:
+                    super_cls = sm.group(1).replace('/', '.')
+                os.remove(p)
+                break
+        a_set(app_el, 'name', super_cls)
+        actions.append('removed previous %s wrapper (original app: %s)' % (full.rsplit('.', 1)[-1], super_cls))
+        app_name = super_cls
+
+    for prov_el in list(app_el.findall('provider')):
+        pn = a_get(prov_el, 'name')
+        if pn and resolve(pkg, pn).rsplit('.', 1)[-1] in provider_names:
+            app_el.remove(prov_el)
+            actions.append('removed previous %s provider' % resolve(pkg, pn).rsplit('.', 1)[-1])
+    for pn_simple in sorted(provider_names):
+        if remove_smali_class(dec, pkg + '.' + pn_simple):
+            actions.append('removed previous %s smali' % pn_simple)
+
+    # ---- 2. locate the launcher activity ----------------------------------
+    launcher = None
+    for child in app_el:
+        if child.tag not in ('activity', 'activity-alias'):
+            continue
+        found_main = False
+        found_launcher = False
+        for ifilter in child.findall('intent-filter'):
+            has_m = any(a_get(a, 'name') == 'android.intent.action.MAIN' for a in ifilter.findall('action'))
+            has_l = any(a_get(c, 'name') == 'android.intent.category.LAUNCHER' for c in ifilter.findall('category'))
+            if has_m and has_l:
+                found_main = True
+                found_launcher = True
+                break
+        if found_main and found_launcher:
+            nm = a_get(child, 'targetActivity') or a_get(child, 'name')
+            if nm:
+                launcher = resolve(pkg, nm)
+                break
+
+    # ---- 3. manifest flags ------------------------------------------------
+    a_set(app_el, 'extractNativeLibs', 'true')
+    if 'debuggable' in flags:
+        a_set(app_el, 'debuggable', 'true')
+    if 'cleartext' in flags:
+        a_set(app_el, 'usesCleartextTraffic', 'true')
+    if 'userca' in flags:
+        merge_or_write_nsc(dec, app_el, args.nsc_name, actions)
+
+    # ---- 4. resolve targets -----------------------------------------------
+    targets = [t.strip() for t in args.targets.split(',') if t.strip()]
+    if not targets:
+        targets = ['launcher']
+    if 'none' in targets:
+        active = []
+    elif 'auto' in targets:
+        active = ['launcher'] if launcher else ['application']
+    else:
+        active = []
+        for t in targets:
+            if t in ('launcher', 'application', 'provider') and t not in active:
+                active.append(t)
+
+    orig_app = resolve(pkg, app_name) if app_name else 'android.app.Application'
+    gen_root = None
+    if 'application' in active or 'provider' in active:
+        gen_root = target_gen_smali_root(dec, same_dex=args.same_dex)
+
+    # ---- 5. wrapper Application -------------------------------------------
+    wrapper_full = pkg + '.' + args.wrapper_class
+    if 'application' in active:
+        if orig_app != 'android.app.Application':
+            strip_final_from_class(dec, orig_app, actions)
+        super_desc = orig_app.replace('.', '/')
+        cls_desc = wrapper_full.replace('.', '/')
+        smali = (
+            '.class public L%s;\n'
+            '.super L%s;\n'
+            '\n'
+            '.method public constructor <init>()V\n'
+            '    .locals 0\n'
+            '\n'
+            '    invoke-direct {p0}, L%s;-><init>()V\n'
+            '\n'
+            '    return-void\n'
+            '.end method\n'
+            '\n'
+            '.method protected attachBaseContext(Landroid/content/Context;)V\n'
+            '    .locals 1\n'
+            '\n'
+            '    :try_start_fg\n'
+            '    const-string v0, "%s"\n'
+            '\n'
+            '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+            '    :try_end_fg\n'
+            '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n'
+            '\n'
+            '    goto :goto_fg\n'
+            '\n'
+            '    :catch_fg\n'
+            '    move-exception v0\n'
+            '\n'
+            '    :goto_fg\n'
+            '    invoke-super {p0, p1}, L%s;->attachBaseContext(Landroid/content/Context;)V\n'
+            '\n'
+            '    return-void\n'
+            '.end method\n'
+        ) % (cls_desc, super_desc, super_desc, args.lib, super_desc)
+        out = os.path.join(gen_root, cls_rel(wrapper_full))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, 'w', encoding='utf-8') as fh:
+            fh.write(smali)
+        a_set(app_el, 'name', wrapper_full)
+        actions.append('generated %s in %s (extends %s, loads "%s" in attachBaseContext)' % (
+            wrapper_full, os.path.basename(gen_root), orig_app, args.lib))
+
+    # ---- 6. ContentProvider -----------------------------------------------
+    prov_full = pkg + '.' + args.provider_class
+    if 'provider' in active:
+        cls_desc = prov_full.replace('.', '/')
+        smali = (
+            '.class public L%s;\n'
+            '.super Landroid/content/ContentProvider;\n'
+            '\n'
+            '.method public constructor <init>()V\n'
+            '    .locals 1\n'
+            '\n'
+            '    invoke-direct {p0}, Landroid/content/ContentProvider;-><init>()V\n'
+            '\n'
+            '    :try_start_fg\n'
+            '    const-string v0, "%s"\n'
+            '\n'
+            '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+            '    :try_end_fg\n'
+            '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n'
+            '\n'
+            '    goto :goto_fg\n'
+            '\n'
+            '    :catch_fg\n'
+            '    move-exception v0\n'
+            '\n'
+            '    :goto_fg\n'
+            '    return-void\n'
+            '.end method\n'
+            '\n'
+            '.method public onCreate()Z\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x1\n'
+            '\n'
+            '    return v0\n'
+            '.end method\n'
+            '\n'
+            '.method public query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x0\n'
+            '\n'
+            '    return-object v0\n'
+            '.end method\n'
+            '\n'
+            '.method public getType(Landroid/net/Uri;)Ljava/lang/String;\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x0\n'
+            '\n'
+            '    return-object v0\n'
+            '.end method\n'
+            '\n'
+            '.method public insert(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x0\n'
+            '\n'
+            '    return-object v0\n'
+            '.end method\n'
+            '\n'
+            '.method public delete(Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)I\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x0\n'
+            '\n'
+            '    return v0\n'
+            '.end method\n'
+            '\n'
+            '.method public update(Landroid/net/Uri;Landroid/content/ContentValues;Ljava/lang/String;[Ljava/lang/String;)I\n'
+            '    .locals 1\n'
+            '\n'
+            '    const/4 v0, 0x0\n'
+            '\n'
+            '    return v0\n'
+            '.end method\n'
+        ) % (cls_desc, args.lib)
+        out = os.path.join(gen_root, cls_rel(prov_full))
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, 'w', encoding='utf-8') as fh:
+            fh.write(smali)
+        if args.authority.startswith('__SUFFIX__:'):
+            authority = pkg + '.' + args.authority.split(':', 1)[1]
+        elif args.authority:
+            authority = args.authority
         else:
-            if not text.endswith('\n'):
-                text += '\n'
-            text += (
-                '\n.method static constructor <clinit>()V\n'
-                '    .locals 2\n\n'
-                '    :try_start_fg\n'
-                '    const-string v0, "%s"\n\n'
-                '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
-                '    :try_end_fg\n'
-                '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n\n'
-                '    goto :goto_fg\n\n'
-                '    :catch_fg\n'
-                '    move-exception v1\n\n'
-                '    :goto_fg\n'
-                '    return-void\n'
-                '.end method\n'
-            ) % args.lib
-            action = 'added new <clinit>'
-        with open(path, 'w', encoding='utf-8') as fh:
-            fh.write(text)
-        actions.append('%s %s <clinit> loads "%s"' % (action, launcher, args.lib))
+            authority = pkg + '.fridainject'
+        prov_el = ET.Element('provider', {
+            ANDROID_KEY + 'name': prov_full,
+            ANDROID_KEY + 'authorities': authority,
+            ANDROID_KEY + 'exported': 'false',
+        })
+        app_el.insert(0, prov_el)
+        actions.append('generated %s in %s (authorities=%s, loads "%s" in constructor)' % (
+            prov_full, os.path.basename(gen_root), authority, args.lib))
 
-with open(xml_path, 'w', encoding='utf-8') as fh:
-    fh.write(xml)
+    # ---- 7. launcher <clinit> ---------------------------------------------
+    if 'launcher' in active:
+        if not launcher:
+            fail('no MAIN/LAUNCHER activity found in AndroidManifest.xml (use --target application/provider/auto)')
+        rel = cls_rel(launcher)
+        sroot, found_ok = find_smali_root(dec, rel)
+        if not found_ok:
+            fail('smali for launcher activity %s not found (looked for %s in smali*)' % (launcher, rel))
+        path = os.path.join(sroot, rel)
+        text = open(path, encoding='utf-8').read()
+        clinit_re = re.compile(r'(?m)^\.method\s+static\s+constructor\s+<clinit>\(\)V\s*$')
+        already = re.search(
+            r'const-string[^\n]*"%s"[\s\S]{0,240}?loadLibrary' % re.escape(args.lib), text)
+        if already:
+            actions.append('launcher %s <clinit> already loads "%s" (skipped)' % (launcher, args.lib))
+        else:
+            m = clinit_re.search(text)
+            suffix = 'fg'
+            n = 0
+            if m:
+                end_m = re.search(r'(?m)^\.end method\s*$', text[m.end():])
+                if not end_m:
+                    fail('malformed smali: <clinit> has no .end method')
+                start = m.start()
+                end = m.end() + end_m.end()
+                block = text[start:end]
+                while (':try_start_' + suffix) in block:
+                    n += 1
+                    suffix = 'fg%d' % n
 
-print('pkg=%s' % pkg)
-print('launcher=%s' % (launcher or ''))
-print('orig_app=%s' % orig_app)
-print('targets=%s' % ','.join(active))
-print('actions=%s' % '; '.join(actions))
+                snippet = (
+                    '    :try_start_%s\n'
+                    '    const-string v0, "%s"\n\n'
+                    '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+                    '    :try_end_%s\n'
+                    '    .catch Ljava/lang/Throwable; {:try_start_%s .. :try_end_%s} :catch_%s\n\n'
+                    '    goto :goto_%s\n\n'
+                    '    :catch_%s\n'
+                    '    move-exception v1\n\n'
+                    '    :goto_%s\n'
+                ) % (suffix, args.lib, suffix, suffix, suffix, suffix, suffix, suffix, suffix)
+
+                reg_m = re.search(r'(?m)^(\s*\.(?:locals|registers))\s+(\d+)\s*$', block)
+                if reg_m and int(reg_m.group(2)) < 2:
+                    block = block[:reg_m.start()] + reg_m.group(1) + ' 2' + block[reg_m.end():]
+
+                lines = block.split('\n')
+                insert_at = None
+                for idx in range(1, len(lines)):
+                    st = lines[idx].strip()
+                    if not st or st.startswith('.') or st.startswith('#') or st.startswith(':'):
+                        continue
+                    insert_at = idx
+                    break
+                if insert_at is None:
+                    ret = block.rfind('return-void')
+                    if ret == -1:
+                        fail('existing <clinit> has no instruction to insert before')
+                    ls = block.rfind('\n', 0, ret) + 1
+                    block = block[:ls] + snippet + block[ls:]
+                else:
+                    head = '\n'.join(lines[:insert_at])
+                    tail = '\n'.join(lines[insert_at:])
+                    block = head + '\n' + snippet + tail
+                text = text[:start] + block + text[end:]
+                action = 'patched existing <clinit>'
+            else:
+                if not text.endswith('\n'):
+                    text += '\n'
+                text += (
+                    '\n.method static constructor <clinit>()V\n'
+                    '    .locals 2\n\n'
+                    '    :try_start_fg\n'
+                    '    const-string v0, "%s"\n\n'
+                    '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+                    '    :try_end_fg\n'
+                    '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n\n'
+                    '    goto :goto_fg\n\n'
+                    '    :catch_fg\n'
+                    '    move-exception v1\n\n'
+                    '    :goto_fg\n'
+                    '    return-void\n'
+                    '.end method\n'
+                ) % args.lib
+                action = 'added new <clinit>'
+            with open(path, 'w', encoding='utf-8') as fh:
+                fh.write(text)
+            actions.append('%s %s <clinit> loads "%s"' % (action, launcher, args.lib))
+
+    try:
+        ET.indent(tree, space='    ')
+    except Exception:
+        pass
+    tree.write(xml_path, encoding='utf-8', xml_declaration=True)
+
+    print('pkg=%s' % pkg)
+    print('launcher=%s' % (launcher or ''))
+    print('orig_app=%s' % orig_app)
+    print('targets=%s' % ','.join(active))
+    print('actions=%s' % '; '.join(actions))
+
+
+if __name__ == '__main__':
+    main()
 PY
 }
 
@@ -3015,6 +4413,24 @@ check_js_syntax() {
 }
 
 # ------------------------------------------------------------- bundle input
+zipalign_file() {
+    local in_apk="$1" out_apk="$2"
+    if [ "$PAGE_ALIGN_FINAL" = "16" ]; then
+        "$ZIPALIGN" -P 16 -f 4 "$in_apk" "$out_apk"
+    else
+        "$ZIPALIGN" -p -f 4 "$in_apk" "$out_apk"
+    fi
+}
+
+zipalign_check_file() {
+    local in_apk="$1"
+    if [ "$PAGE_ALIGN_FINAL" = "16" ]; then
+        "$ZIPALIGN" -c -P 16 4 "$in_apk"
+    else
+        "$ZIPALIGN" -c -p 4 "$in_apk"
+    fi
+}
+
 prepare_bundle() {
     local input="$1"
     local ext="${input##*.}"
@@ -3025,59 +4441,64 @@ prepare_bundle() {
     BUNDLE_DIR=""
     BUNDLE_BASE_REL=""
     BUNDLE_SPLITS_REL=()
+    BUNDLE_ABI_OWNER=()
+    MODIFIED_SPLITS=()
+    SPLIT_STAGED_FILES=()
+
+    local actual_input="$input"
+    if [ "$ext" = "aab" ]; then
+        if ! resolve_bundletool; then
+            die ".aab input requires bundletool (pass --bundletool PATH, add bundletool to PATH, or place bundletool*.jar in $PWD or $CACHE_DIR)"
+        fi
+        local aab_apks="$APK_WORK/aab_bundle.apks"
+        info "Converting .aab to split APK bundle via bundletool ..."
+        local -a bt_cmd=()
+        if [[ "$BUNDLETOOL_PATH" == *.jar ]]; then
+            bt_cmd=(java -jar "$BUNDLETOOL_PATH")
+        else
+            bt_cmd=("$BUNDLETOOL_PATH")
+        fi
+        local -a bt_args=(build-apks --bundle="$input" --output="$aab_apks" --overwrite)
+        if ! "${bt_cmd[@]}" "${bt_args[@]}" > "$APK_WORK/bundletool.log" 2>&1; then
+            tail -n 30 "$APK_WORK/bundletool.log" >&2
+            die "bundletool build-apks failed"
+        fi
+        actual_input="$aab_apks"
+        ext="apks"
+        ok "Converted .aab to .apks bundle"
+    fi
+
     case "$ext" in
         xapk|apks|apkm|zip)
             BUNDLE_MODE=1
             BUNDLE_KIND="$ext"
             BUNDLE_DIR="$APK_WORK/bundle"
             mkdir -p "$BUNDLE_DIR"
-            if ! unzip -q -o "$input" -d "$BUNDLE_DIR"; then
-                die "Could not extract bundle $input"
+            if ! unzip -q -o "$actual_input" -d "$BUNDLE_DIR"; then
+                die "Could not extract bundle $actual_input"
             fi
-            local selected
-            selected=$(python3 - "$BUNDLE_DIR" <<'PY'
-import os, sys
-root = sys.argv[1]
-apks = []
-for dp, _dn, fns in os.walk(root):
-    for fn in fns:
-        if fn.lower().endswith('.apk'):
-            p = os.path.join(dp, fn)
-            apks.append((os.path.relpath(p, root), os.path.getsize(p)))
-if not apks:
-    sys.exit(1)
-base = None
-for rel, sz in apks:
-    if rel.lower() == 'base.apk' or rel.lower().endswith('/base.apk'):
-        base = (rel, sz)
-        break
-if base is None:
-    cand = [(rel, sz) for rel, sz in apks if '.config.' not in rel.lower()]
-    if len(cand) == 1:
-        base = cand[0]
-    elif cand:
-        base = max(cand, key=lambda t: t[1])
-    else:
-        base = max(apks, key=lambda t: t[1])
-print(base[0])
-PY
-) || die "No .apk files found inside $input"
-            BUNDLE_BASE_REL="$selected"
+            local ins_json="$APK_WORK/bundle_inspect.json"
+            if ! python3 "$SPLIT_PY" inspect "$BUNDLE_DIR" > "$ins_json"; then
+                die "No .apk files found inside $actual_input"
+            fi
+            BUNDLE_BASE_REL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base"])' "$ins_json")
             SRC_APK="$BUNDLE_DIR/$BUNDLE_BASE_REL"
-            mapfile -t BUNDLE_SPLITS_REL < <(python3 - "$BUNDLE_DIR" "$BUNDLE_BASE_REL" <<'PY'
-import os, sys
-root, base = sys.argv[1], sys.argv[2]
-out = []
-for dp, _dn, fns in os.walk(root):
-    for fn in fns:
-        if fn.lower().endswith('.apk'):
-            rel = os.path.relpath(os.path.join(dp, fn), root)
-            if rel != base:
-                out.append(rel)
-print('\n'.join(sorted(out)))
+            mapfile -t BUNDLE_SPLITS_REL < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["splits"]))' "$ins_json")
+            local _abi _owner
+            while IFS=$'\t' read -r _abi _owner; do
+                [ -n "$_abi" ] && BUNDLE_ABI_OWNER[$_abi]="$_owner"
+            done < <(python3 - "$ins_json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for a, o in d.get('abi_owners', {}).items():
+    print('%s\t%s' % (a, o))
 PY
 )
-            ok "Split bundle ($ext): base=$BUNDLE_BASE_REL, ${#BUNDLE_SPLITS_REL[@]} split(s)"
+            local _owners_str=""
+            for _abi in "${!BUNDLE_ABI_OWNER[@]}"; do
+                _owners_str+="${_abi}->${BUNDLE_ABI_OWNER[$_abi]} "
+            done
+            ok "Split bundle ($ext): base=$BUNDLE_BASE_REL, ${#BUNDLE_SPLITS_REL[@]} split(s)${_owners_str:+ | libs: ${_owners_str% }}"
             ;;
     esac
 }
@@ -3158,6 +4579,9 @@ compute_output_path() {
     base="$(basename "$input")"
     ext="${base##*.}"
     base="${base%.*}"
+    if [ "${ext,,}" = "aab" ]; then
+        ext="apks"
+    fi
     local is_dir=0
     if [ ${#APK_LIST[@]} -gt 1 ]; then is_dir=1; fi
     if [ -n "$OUT_PATH" ]; then
@@ -3182,11 +4606,21 @@ compute_output_path() {
 build_gadget_config() {
     local cfg=""
     if [ "$MODE" = "script" ]; then
-        cfg=$(printf '{\n  "interaction": {\n    "type": "script",\n    "path": "%s"\n  }\n}' "$LIB_BASE.script.so")
+        if [ -n "$ON_CHANGE" ]; then
+            cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"script","path":sys.argv[1],"on_change":sys.argv[2]}}, indent=2))' "$LIB_BASE.script.so" "$ON_CHANGE")
+        else
+            cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"script","path":sys.argv[1]}}, indent=2))' "$LIB_BASE.script.so")
+        fi
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        if [ -n "$ON_CHANGE" ]; then
+            cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"script-directory","path":sys.argv[1],"on_change":sys.argv[2]}}, indent=2))' "$SCRIPT_DIR_REMOTE" "$ON_CHANGE")
+        else
+            cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"script-directory","path":sys.argv[1]}}, indent=2))' "$SCRIPT_DIR_REMOTE")
+        fi
     elif [ "$INTERACTION" = "connect" ]; then
-        cfg=$(printf '{\n  "interaction": {\n    "type": "connect",\n    "address": "%s",\n    "port": %s,\n    "on_load": "%s"\n  }\n}' "$CONNECT_HOST" "$CONNECT_PORT" "$ON_LOAD")
+        cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"connect","address":sys.argv[1],"port":int(sys.argv[2]),"on_load":sys.argv[3]}}, indent=2))' "$CONNECT_HOST" "$CONNECT_PORT" "$ON_LOAD")
     else
-        cfg=$(printf '{\n  "interaction": {\n    "type": "listen",\n    "address": "%s",\n    "port": %s,\n    "on_load": "%s"\n  }\n}' "$BIND_ADDR" "${PORT_FINAL:-${PORT:-27043}}" "$ON_LOAD")
+        cfg=$(python3 -c 'import json,sys; print(json.dumps({"interaction":{"type":"listen","address":sys.argv[1],"port":int(sys.argv[2]),"on_load":sys.argv[3]}}, indent=2))' "$BIND_ADDR" "${PORT_FINAL:-${PORT:-27043}}" "$ON_LOAD")
     fi
     if ! printf '%s' "$cfg" | python3 -c 'import json,sys; json.load(sys.stdin)' 2>/dev/null; then
         die "Internal error: generated gadget config is not valid JSON"
@@ -3195,14 +4629,173 @@ build_gadget_config() {
     ok "Gadget config: $(printf '%s' "$cfg" | tr -d '\n' | sed 's/  */ /g')"
 }
 
+# Helper: returns owning container ("base" or split rel path) for an ABI.
+_abi_owner() {
+    local abi="$1"
+    if [ "$BUNDLE_MODE" = 1 ] && [ -n "${BUNDLE_ABI_OWNER[$abi]:-}" ]; then
+        printf '%s' "${BUNDLE_ABI_OWNER[$abi]}"
+    else
+        printf 'base'
+    fi
+}
+
+# Helper: stage a file to add/replace inside a split APK.
+SPLIT_STAGE_SEQ=0
+_stage_split_file() {
+    local rel="$1" arc_path="$2" local_file="$3"
+    local key
+    key=$(printf '%s' "$rel" | tr '/ ' '__')
+    local sdir="$APK_WORK/split_stage/$key"
+    mkdir -p "$sdir"
+    SPLIT_STAGE_SEQ=$((SPLIT_STAGE_SEQ + 1))
+    local dst="$sdir/${SPLIT_STAGE_SEQ}_$(basename "$arc_path")"
+    cp -f "$local_file" "$dst"
+    local list_file="$sdir/_ops.txt"
+    printf 'ADD\t%s\t%s\n' "$arc_path" "$dst" >> "$list_file"
+    MODIFIED_SPLITS[$rel]=1
+    SPLIT_STAGED_FILES[$rel]="$sdir"
+}
+
+_stage_split_remove() {
+    local rel="$1" arc_path="$2"
+    local key
+    key=$(printf '%s' "$rel" | tr '/ ' '__')
+    local sdir="$APK_WORK/split_stage/$key"
+    mkdir -p "$sdir"
+    printf 'REM\t%s\n' "$arc_path" >> "$sdir/_ops.txt"
+    MODIFIED_SPLITS[$rel]=1
+    SPLIT_STAGED_FILES[$rel]="$sdir"
+}
+
+try_fast_elf_patch() {
+    local apk_work="$1"
+    local axml_in="$apk_work/manifest_orig.xml"
+    local axml_out="$apk_work/manifest_patched.xml"
+    if ! unzip -p "$SRC_APK" "AndroidManifest.xml" > "$axml_in" 2>/dev/null; then
+        return 1
+    fi
+    local info_json rc=0
+    info_json=$(python3 "$AXML_PY" "$axml_in" --out "$axml_out" --set-extract-native-libs 2>"$apk_work/axml.err") || rc=$?
+    if [ "$rc" != 0 ]; then
+        warn "Fast-ELF binary AXML patch unsupported for this APK (falling back to apktool): $(cat "$apk_work/axml.err" 2>/dev/null || true)"
+        return 1
+    fi
+    APP_PACKAGE=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("pkg",""))' <<< "$info_json")
+    LAUNCHER_ACTIVITY=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("launcher",""))' <<< "$info_json")
+    ORIG_APP_NAME=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("orig_app",""))' <<< "$info_json")
+    local act
+    act=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("action",""))' <<< "$info_json")
+    HAVE_JAVA_TARGET=0
+    ACTIVE_TARGETS=""
+    ok "Fast-ELF binary AXML patched (extractNativeLibs=true, action=$act, skipped apktool!)"
+    return 0
+}
+
 decode_and_patch() {
     local apk_work="$1" patch_targets="$2"
+    [ -n "$APKTOOL_JAR" ] || resolve_apktool
     info "Decompiling with apktool ..."
-    if ! "${APKTOOL[@]}" d "$SRC_APK" -o "$apk_work/dec" -f > "$apk_work/apktool_decode.log" 2>&1; then
+    local -a dec_args=(d "$SRC_APK" -o "$apk_work/dec" -f)
+    if [ "$NO_RES" = 1 ]; then
+        dec_args+=(-r)
+    fi
+    if [ "$TARGET_IS_ELF" = 1 ] && [ "$NO_RES" = 0 ]; then
+        dec_args+=(-s)
+    fi
+    if ! "${APKTOOL[@]}" "${dec_args[@]}" > "$apk_work/apktool_decode.log" 2>&1; then
         tail -n 30 "$apk_work/apktool_decode.log" >&2
         die "apktool decode failed"
     fi
     [ -f "$apk_work/dec/AndroidManifest.xml" ] || die "apktool output is missing AndroidManifest.xml"
+
+    # Under -r (--no-res), apktool leaves AndroidManifest.xml binary.
+    if [ "$NO_RES" = 1 ] && [ "$(head -c 2 "$apk_work/dec/AndroidManifest.xml" | od -An -tx1 | tr -d ' \n')" = "0300" ]; then
+        if [ "$DEBUGGABLE" = 1 ] || [ "$CLEARTEXT" = 1 ] || [ "$USERCERT" = 1 ]; then
+            die "--no-res leaves AndroidManifest.xml binary; remove --no-res when using --debuggable/--cleartext/--user-ca"
+        fi
+        if [ "$patch_targets" != "none" ] && [ "$patch_targets" != "launcher" ]; then
+            die "--no-res leaves AndroidManifest.xml binary; remove --no-res for --target $patch_targets (only launcher/elf supported with --no-res)"
+        fi
+        local info_json rc=0
+        info_json=$(python3 "$AXML_PY" "$apk_work/dec/AndroidManifest.xml" --out "$apk_work/dec/AndroidManifest.xml" --set-extract-native-libs 2>"$apk_work/axml.err") || rc=$?
+        if [ "$rc" != 0 ]; then
+            die "Binary AXML patch failed under --no-res: $(cat "$apk_work/axml.err" 2>/dev/null || true)"
+        fi
+        APP_PACKAGE=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("pkg",""))' <<< "$info_json")
+        LAUNCHER_ACTIVITY=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("launcher",""))' <<< "$info_json")
+        ORIG_APP_NAME=$(python3 -c 'import json,sys; print(json.load(sys.stdin).get("orig_app",""))' <<< "$info_json")
+        if [ "$patch_targets" = "launcher" ]; then
+            [ -n "$LAUNCHER_ACTIVITY" ] || die "--no-res: could not locate MAIN/LAUNCHER activity in binary manifest"
+            # Patch only the launcher smali directly without rewriting binary XML
+            local rel found_path=""
+            rel="${LAUNCHER_ACTIVITY//.//}.smali"
+            for d in "$apk_work/dec"/smali*; do
+                [ -f "$d/$rel" ] && found_path="$d/$rel" && break
+            done
+            [ -n "$found_path" ] || die "--no-res: launcher smali not found ($rel)"
+            python3 - "$found_path" "$LIB_LOAD_NAME" <<'PY'
+import re, sys
+path, lib = sys.argv[1], sys.argv[2]
+text = open(path, encoding='utf-8').read()
+if re.search(r'const-string[^\n]*"%s"[\s\S]{0,240}?loadLibrary' % re.escape(lib), text):
+    sys.exit(0)
+if not text.endswith('\n'):
+    text += '\n'
+m = re.search(r'(?m)^\.method\s+static\s+constructor\s+<clinit>\(\)V\s*$', text)
+if m:
+    end_m = re.search(r'(?m)^\.end method\s*$', text[m.end():])
+    if not end_m:
+        sys.exit('malformed <clinit>')
+    s, e = m.start(), m.end() + end_m.end()
+    blk = text[s:e]
+    reg_m = re.search(r'(?m)^(\s*\.(?:locals|registers))\s+(\d+)\s*$', blk)
+    if reg_m and int(reg_m.group(2)) < 2:
+        blk = blk[:reg_m.start()] + reg_m.group(1) + ' 2' + blk[reg_m.end():]
+    snip = (
+        '    :try_start_fg\n'
+        '    const-string v0, "%s"\n\n'
+        '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+        '    :try_end_fg\n'
+        '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n\n'
+        '    goto :goto_fg\n\n'
+        '    :catch_fg\n'
+        '    move-exception v1\n\n'
+        '    :goto_fg\n'
+    ) % lib
+    lines = blk.split('\n')
+    ins = next((i for i in range(1, len(lines)) if lines[i].strip() and not lines[i].strip().startswith(('.', '#', ':'))), None)
+    if ins is None:
+        sys.exit('cannot locate insertion point in <clinit>')
+    blk = '\n'.join(lines[:ins]) + '\n' + snip + '\n'.join(lines[ins:])
+    text = text[:s] + blk + text[e:]
+else:
+    text += (
+        '\n.method static constructor <clinit>()V\n'
+        '    .locals 2\n\n'
+        '    :try_start_fg\n'
+        '    const-string v0, "%s"\n\n'
+        '    invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V\n'
+        '    :try_end_fg\n'
+        '    .catch Ljava/lang/Throwable; {:try_start_fg .. :try_end_fg} :catch_fg\n\n'
+        '    goto :goto_fg\n\n'
+        '    :catch_fg\n'
+        '    move-exception v1\n\n'
+        '    :goto_fg\n'
+        '    return-void\n'
+        '.end method\n'
+    ) % lib
+open(path, 'w', encoding='utf-8').write(text)
+PY
+            HAVE_JAVA_TARGET=1
+            ACTIVE_TARGETS="launcher"
+            ok "Patched binary manifest (extractNativeLibs=true) + launcher smali under --no-res"
+        else
+            HAVE_JAVA_TARGET=0
+            ACTIVE_TARGETS=""
+            ok "Patched binary manifest (extractNativeLibs=true) under --no-res"
+        fi
+        return 0
+    fi
 
     local flags_csv=""
     [ "$DEBUGGABLE" = 1 ] && flags_csv+="debuggable,"
@@ -3210,8 +4803,19 @@ decode_and_patch() {
     [ "$USERCERT" = 1 ] && flags_csv+="userca,"
     flags_csv="${flags_csv%,}"
 
-    if ! python3 "$WORK/patch_dec.py" "$apk_work/dec" --lib "$LIB_LOAD_NAME" \
-            --targets "$patch_targets" --flags "$flags_csv" > "$apk_work/patch.txt" 2> "$apk_work/patch.err"; then
+    local -a patch_cmd=(
+        python3 "$WORK/patch_dec.py" "$apk_work/dec"
+        --lib "$LIB_LOAD_NAME"
+        --targets "$patch_targets"
+        --flags "$flags_csv"
+        --wrapper-class "$EFF_WRAPPER_CLASS"
+        --provider-class "$EFF_PROVIDER_CLASS"
+        --authority "$EFF_PROVIDER_AUTHORITY"
+        --nsc-name "$EFF_NSC_NAME"
+    )
+    [ "$SAME_DEX" = 1 ] && patch_cmd+=(--same-dex)
+
+    if ! "${patch_cmd[@]}" > "$apk_work/patch.txt" 2> "$apk_work/patch.err"; then
         cat "$apk_work/patch.err" >&2
         die "Failed to patch AndroidManifest.xml / smali"
     fi
@@ -3226,39 +4830,78 @@ decode_and_patch() {
 }
 
 inject_libs() {
-    local dec="$1" abi src d
-    # remove known previous gadget artifacts across all ABI dirs (clean re-inject)
-    for d in "$dec"/lib/*; do
-        [ -d "$d" ] || continue
-        rm -f "$d/libfrida-gadget.so" "$d/libfrida-gadget.config.so" "$d/libfrida-gadget.script.so" \
-              "$d/$LIB_NAME" "$d/$LIB_BASE.config.so" "$d/$LIB_BASE.script.so"
-    done
+    local dec="$1" fast_mode="${2:-0}" abi src d owner cfg_file rel entry
+    # Clean known previous gadget artifacts in base (when decoded)
+    if [ "$fast_mode" = 0 ] && [ -d "$dec/lib" ]; then
+        for d in "$dec"/lib/*; do
+            [ -d "$d" ] || continue
+            rm -f "$d/libfrida-gadget.so" "$d/libfrida-gadget.config.so" "$d/libfrida-gadget.script.so" \
+                  "$d/$LIB_NAME" "$d/$LIB_BASE.config.so" "$d/$LIB_BASE.script.so"
+        done
+    elif [ "$fast_mode" = 1 ]; then
+        while IFS= read -r entry; do
+            [ -n "$entry" ] && _stage_split_remove "__BASE__" "$entry"
+        done < <(unzip -Z1 "$SRC_APK" 2>/dev/null | grep -E "^lib/[^/]+/(libfrida-gadget|${LIB_BASE//-/\\-})(\\.config|\\.script)?\\.so$" || true)
+    fi
+
+    # Clean known previous gadget artifacts in split APKs (if any)
+    if [ "$BUNDLE_MODE" = 1 ]; then
+        for rel in "${BUNDLE_SPLITS_REL[@]}"; do
+            while IFS= read -r entry; do
+                [ -n "$entry" ] && _stage_split_remove "$rel" "$entry"
+            done < <(unzip -Z1 "$BUNDLE_DIR/$rel" 2>/dev/null | grep -E "^lib/[^/]+/(libfrida-gadget|${LIB_BASE//-/\\-})(\\.config|\\.script)?\\.so$" || true)
+        done
+    fi
+
+    cfg_file="$APK_WORK/gadget.config.so"
+    printf '%s\n' "$GADGET_CONFIG_JSON" > "$cfg_file"
+
     for abi in "${INJECT_ABIS[@]}"; do
         src="${GADGET_FOR_ABI[$abi]:-}"
         if [ -z "$src" ] || [ ! -f "$src" ]; then
             die "No gadget file resolved for ABI $abi"
         fi
-        mkdir -p "$dec/lib/$abi"
-        cp -f "$src" "$dec/lib/$abi/$LIB_NAME"
-        printf '%s\n' "$GADGET_CONFIG_JSON" > "$dec/lib/$abi/$LIB_BASE.config.so"
-        if [ "$MODE" = "script" ]; then
-            cp -f "$CUR_COMBINED_JS" "$dec/lib/$abi/$LIB_BASE.script.so"
-        fi
+        owner=$(_abi_owner "$abi")
         local extra=""
         [ "$MODE" = "script" ] && extra=" + $LIB_BASE.script.so"
-        ok "Injected lib/$abi/$LIB_NAME + $LIB_BASE.config.so$extra"
+        if [ "$owner" != "base" ]; then
+            _stage_split_file "$owner" "lib/$abi/$LIB_NAME" "$src"
+            _stage_split_file "$owner" "lib/$abi/$LIB_BASE.config.so" "$cfg_file"
+            if [ "$MODE" = "script" ]; then
+                _stage_split_file "$owner" "lib/$abi/$LIB_BASE.script.so" "$CUR_COMBINED_JS"
+            fi
+            ok "Staged lib/$abi/$LIB_NAME + $LIB_BASE.config.so$extra into split $owner"
+        elif [ "$fast_mode" = 1 ]; then
+            _stage_split_file "__BASE__" "lib/$abi/$LIB_NAME" "$src"
+            _stage_split_file "__BASE__" "lib/$abi/$LIB_BASE.config.so" "$cfg_file"
+            if [ "$MODE" = "script" ]; then
+                _stage_split_file "__BASE__" "lib/$abi/$LIB_BASE.script.so" "$CUR_COMBINED_JS"
+            fi
+            ok "Staged lib/$abi/$LIB_NAME + $LIB_BASE.config.so$extra into base APK (fast-elf)"
+        else
+            mkdir -p "$dec/lib/$abi"
+            cp -f "$src" "$dec/lib/$abi/$LIB_NAME"
+            cp -f "$cfg_file" "$dec/lib/$abi/$LIB_BASE.config.so"
+            if [ "$MODE" = "script" ]; then
+                cp -f "$CUR_COMBINED_JS" "$dec/lib/$abi/$LIB_BASE.script.so"
+            fi
+            ok "Injected lib/$abi/$LIB_NAME + $LIB_BASE.config.so$extra"
+        fi
     done
 }
 
 apply_elf_patch() {
-    local apk_work="$1"
-    if ! command -v patchelf >/dev/null 2>&1; then
-        die "--target elf requires patchelf (install it with: apt-get install patchelf)"
-    fi
-    local target="$ELF_TARGET" a f bn
+    local apk_work="$1" fast_mode="${2:-0}"
+    local target="$ELF_TARGET" a owner f bn arc_path res warn_str min_al=0
+    [ "$PAGE_ALIGN_FINAL" = "16" ] && min_al=16384
+
+    # Auto-discover target native library across BOTH base APK and ABI splits
     if [ -z "$target" ]; then
         for a in "${INJECT_ABIS[@]}"; do
-            if [ -f "$apk_work/dec/lib/$a/libflutter.so" ]; then
+            owner=$(_abi_owner "$a")
+            local container="$SRC_APK"
+            [ "$owner" != "base" ] && container="$BUNDLE_DIR/$owner"
+            if unzip -Z1 "$container" 2>/dev/null | grep -qxF "lib/$a/libflutter.so"; then
                 target="libflutter.so"
                 break
             fi
@@ -3266,46 +4909,98 @@ apply_elf_patch() {
     fi
     if [ -z "$target" ]; then
         for a in "${INJECT_ABIS[@]}"; do
-            [ -d "$apk_work/dec/lib/$a" ] || continue
-            for f in "$apk_work/dec/lib/$a"/*.so; do
-                [ -f "$f" ] || continue
-                bn="$(basename "$f")"
+            owner=$(_abi_owner "$a")
+            local container="$SRC_APK"
+            [ "$owner" != "base" ] && container="$BUNDLE_DIR/$owner"
+            while IFS= read -r arc_path; do
+                [ -n "$arc_path" ] || continue
+                bn="$(basename "$arc_path")"
                 case "$bn" in
                     "$LIB_NAME"|"$LIB_BASE.config.so"|"$LIB_BASE.script.so"|libfrida-gadget.so|libfrida-gadget.config.so|libfrida-gadget.script.so) continue ;;
                 esac
                 target="$bn"
                 break
-            done
+            done < <(unzip -Z1 "$container" 2>/dev/null | grep -E "^lib/${a}/[^/]+\.so$" | sort || true)
             [ -n "$target" ] && break
         done
     fi
     [ -n "$target" ] || die "No native library found to patch with DT_NEEDED (pass --elf-target LIB)"
+
     local patched=0
     for a in "${INJECT_ABIS[@]}"; do
-        f="$apk_work/dec/lib/$a/$target"
-        if [ ! -f "$f" ]; then
-            warn "ELF target $target is not present for ABI $a - skipped"
-            continue
-        fi
-        chmod u+w "$f"
-        local needed n already=0
-        needed=$(patchelf --print-needed "$f" 2>/dev/null || true)
-        for n in $needed; do
-            if [ "$n" = "$LIB_NAME" ]; then
-                already=1
+        owner=$(_abi_owner "$a")
+        local rem_arg=""
+        [ "$LIB_NAME" != "libfrida-gadget.so" ] && rem_arg="libfrida-gadget.so"
+        if [ "$owner" != "base" ]; then
+            local container="$BUNDLE_DIR/$owner"
+            if ! unzip -Z1 "$container" 2>/dev/null | grep -qxF "lib/$a/$target"; then
+                warn "ELF target $target is not present in split $owner for ABI $a - skipped"
+                continue
             fi
-            if [ "$n" = "libfrida-gadget.so" ] && [ "$LIB_NAME" != "libfrida-gadget.so" ]; then
-                patchelf --remove-needed "$n" "$f" 2>/dev/null || true
+            mkdir -p "$apk_work/elf_work/$a"
+            f="$apk_work/elf_work/$a/$target"
+            unzip -p "$container" "lib/$a/$target" > "$f"
+            chmod u+w "$f"
+            res=$(python3 "$ELF_PY" patch "$f" --add "$LIB_NAME" --remove "$rem_arg" --backend "$ELF_BACKEND" --min-align "$min_al") \
+                || die "ELF DT_NEEDED patch failed on $owner:lib/$a/$target"
+            _stage_split_file "$owner" "lib/$a/$target" "$f"
+            warn_str=$(printf '%s' "$res" | sed -n 's/.*warn=//p')
+            ok "ELF patched ($owner): lib/$a/$target DT_NEEDED += $LIB_NAME ($res)"
+            [ -n "$warn_str" ] && warn "ELF PT_LOAD alignment warning for lib/$a/$target: $warn_str"
+            patched=1
+        elif [ "$fast_mode" = 1 ]; then
+            if ! unzip -Z1 "$SRC_APK" 2>/dev/null | grep -qxF "lib/$a/$target"; then
+                warn "ELF target $target is not present in base APK for ABI $a - skipped"
+                continue
             fi
-        done
-        if [ "$already" = 0 ]; then
-            patchelf --add-needed "$LIB_NAME" "$f" || die "patchelf --add-needed failed on lib/$a/$target"
+            mkdir -p "$apk_work/elf_work/$a"
+            f="$apk_work/elf_work/$a/$target"
+            unzip -p "$SRC_APK" "lib/$a/$target" > "$f"
+            chmod u+w "$f"
+            res=$(python3 "$ELF_PY" patch "$f" --add "$LIB_NAME" --remove "$rem_arg" --backend "$ELF_BACKEND" --min-align "$min_al") \
+                || die "ELF DT_NEEDED patch failed on base:lib/$a/$target"
+            _stage_split_file "__BASE__" "lib/$a/$target" "$f"
+            warn_str=$(printf '%s' "$res" | sed -n 's/.*warn=//p')
+            ok "ELF patched (base fast-elf): lib/$a/$target DT_NEEDED += $LIB_NAME ($res)"
+            [ -n "$warn_str" ] && warn "ELF PT_LOAD alignment warning for lib/$a/$target: $warn_str"
+            patched=1
+        else
+            f="$apk_work/dec/lib/$a/$target"
+            if [ ! -f "$f" ]; then
+                warn "ELF target $target is not present for ABI $a - skipped"
+                continue
+            fi
+            chmod u+w "$f"
+            res=$(python3 "$ELF_PY" patch "$f" --add "$LIB_NAME" --remove "$rem_arg" --backend "$ELF_BACKEND" --min-align "$min_al") \
+                || die "ELF DT_NEEDED patch failed on lib/$a/$target"
+            warn_str=$(printf '%s' "$res" | sed -n 's/.*warn=//p')
+            ok "ELF patched: lib/$a/$target DT_NEEDED += $LIB_NAME ($res)"
+            [ -n "$warn_str" ] && warn "ELF PT_LOAD alignment warning for lib/$a/$target: $warn_str"
+            patched=1
         fi
-        ok "patchelf: lib/$a/$target DT_NEEDED += $LIB_NAME"
-        patched=1
     done
-    [ "$patched" = 1 ] || die "patchelf could not patch any ABI (target $target missing)"
+    [ "$patched" = 1 ] || die "Could not patch any ABI (target $target missing)"
     ELF_INJECTED="$target"
+}
+
+apply_staged_zip_ops() {
+    local rel="$1" in_apk="$2" out_apk="$3"
+    local key sdir ops_file
+    key=$(printf '%s' "$rel" | tr '/ ' '__')
+    sdir="$APK_WORK/split_stage/$key"
+    ops_file="$sdir/_ops.txt"
+    [ -f "$ops_file" ] || { cp -f "$in_apk" "$out_apk"; return 0; }
+    local -a args=(python3 "$SPLIT_PY" patch-zip "$in_apk" "$out_apk" --mode "$COMPRESS_MODE" --lib-base "$LIB_BASE")
+    local kind arc src
+    while IFS=$'\t' read -r kind arc src; do
+        [ -n "$kind" ] || continue
+        if [ "$kind" = "REM" ]; then
+            args+=(--remove "$arc")
+        elif [ "$kind" = "ADD" ]; then
+            args+=(--add "${arc}=${src}")
+        fi
+    done < "$ops_file"
+    "${args[@]}" || die "Failed to rewrite zip $rel"
 }
 
 apply_compression() {
@@ -3321,26 +5016,40 @@ verify_build() {
         tail -n 10 "$apk_work/unzip_test.log" >&2
         die "Post-build check failed: rebuilt APK is not a valid zip"
     fi
-    local listing a abi0
+    local listing a abi0 owner target_zip first_gadget_zip="" first_gadget_abi=""
     listing=$(unzip -Z1 "$unsigned")
     abi0="${INJECT_ABIS[0]}"
+
     for a in "${INJECT_ABIS[@]}"; do
-        if ! printf '%s\n' "$listing" | grep -qxF "lib/$a/$LIB_NAME"; then
-            die "Post-build check failed: lib/$a/$LIB_NAME missing from the rebuilt APK"
+        owner=$(_abi_owner "$a")
+        if [ "$owner" != "base" ]; then
+            target_zip="$apk_work/split_rebuilt/$(printf '%s' "$owner" | tr '/ ' '__').apk"
+            [ -f "$target_zip" ] || die "Post-build check failed: rebuilt split missing for $owner"
+        else
+            target_zip="$unsigned"
         fi
-        if ! printf '%s\n' "$listing" | grep -qxF "lib/$a/$LIB_BASE.config.so"; then
-            die "Post-build check failed: lib/$a/$LIB_BASE.config.so missing from the rebuilt APK"
+        local zlist
+        zlist=$(unzip -Z1 "$target_zip")
+        if ! printf '%s\n' "$zlist" | grep -qxF "lib/$a/$LIB_NAME"; then
+            die "Post-build check failed: lib/$a/$LIB_NAME missing from $owner"
+        fi
+        if ! printf '%s\n' "$zlist" | grep -qxF "lib/$a/$LIB_BASE.config.so"; then
+            die "Post-build check failed: lib/$a/$LIB_BASE.config.so missing from $owner"
         fi
         if [ "$MODE" = "script" ]; then
-            if ! printf '%s\n' "$listing" | grep -qxF "lib/$a/$LIB_BASE.script.so"; then
-                die "Post-build check failed: lib/$a/$LIB_BASE.script.so missing from the rebuilt APK"
+            if ! printf '%s\n' "$zlist" | grep -qxF "lib/$a/$LIB_BASE.script.so"; then
+                die "Post-build check failed: lib/$a/$LIB_BASE.script.so missing from $owner"
             fi
+        fi
+        if [ -z "$first_gadget_zip" ]; then
+            first_gadget_zip="$target_zip"
+            first_gadget_abi="$a"
         fi
     done
 
     local cfg
-    cfg=$(unzip -p "$unsigned" "lib/$abi0/$LIB_BASE.config.so")
-    if ! printf '%s' "$cfg" | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d["interaction"]["type"]; assert t in ("listen","connect","script"), t; print("config JSON OK: interaction=" + t)' > "$apk_work/cfgcheck.log" 2>&1; then
+    cfg=$(unzip -p "$first_gadget_zip" "lib/$first_gadget_abi/$LIB_BASE.config.so")
+    if ! printf '%s' "$cfg" | python3 -c 'import json,sys; d=json.load(sys.stdin); t=d["interaction"]["type"]; assert t in ("listen","connect","script","script-directory"), t; print("config JSON OK: interaction=" + t)' > "$apk_work/cfgcheck.log" 2>&1; then
         cat "$apk_work/cfgcheck.log" >&2
         die "Post-build check failed: gadget config JSON is invalid"
     fi
@@ -3364,14 +5073,20 @@ verify_build() {
     fi
 
     if [ "$TARGET_IS_ELF" = 1 ] && [ -n "$ELF_INJECTED" ]; then
-        unzip -p "$unsigned" "lib/$abi0/$ELF_INJECTED" > "$apk_work/elfcheck.so"
-        if ! patchelf --print-needed "$apk_work/elfcheck.so" | grep -qxF "$LIB_NAME"; then
+        local e_owner e_zip
+        e_owner=$(_abi_owner "$first_gadget_abi")
+        e_zip="$unsigned"
+        [ "$e_owner" != "base" ] && e_zip="$apk_work/split_rebuilt/$(printf '%s' "$e_owner" | tr '/ ' '__').apk"
+        unzip -p "$e_zip" "lib/$first_gadget_abi/$ELF_INJECTED" > "$apk_work/elfcheck.so"
+        if ! python3 "$ELF_PY" needed "$apk_work/elfcheck.so" | grep -qxF "$LIB_NAME"; then
             die "Post-build check failed: $ELF_INJECTED has no DT_NEEDED entry $LIB_NAME"
         fi
-        ok "Post-build check: DT_NEEDED $LIB_NAME present in $ELF_INJECTED"
+        local align_line
+        align_line=$(python3 "$ELF_PY" check-align "$apk_work/elfcheck.so" --min 16384 2>&1 || true)
+        ok "Post-build check: DT_NEEDED $LIB_NAME present in $ELF_INJECTED ($align_line)"
     fi
 
-    python3 - "$unsigned" "lib/$abi0/$LIB_NAME" <<'PY' > "$apk_work/comp.log"
+    python3 - "$first_gadget_zip" "lib/$first_gadget_abi/$LIB_NAME" <<'PY' > "$apk_work/comp.log"
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 info = z.getinfo(sys.argv[2])
@@ -3398,14 +5113,14 @@ sign_base_apk() {
         cat "$apk_work/verify.log" >&2
         die "apksigner verify failed"
     fi
-    if ! "$ZIPALIGN" -c -p 4 "$signed" > "$apk_work/zipalign_check.log" 2>&1; then
+    if ! zipalign_check_file "$signed" > "$apk_work/zipalign_check.log" 2>&1; then
         cat "$apk_work/zipalign_check.log" >&2
-        die "zipalign check failed on the signed APK"
+        die "zipalign (${PAGE_ALIGN_FINAL} KB) check failed on the signed APK"
     fi
     local out
     out=$(python3 "$APSIG_PY" "$signed" 2>/dev/null | head -n 1 || true)
     NEW_SIGNER_SHA=$(printf '%s' "$out" | sed -n 's/.*sha256=\([0-9a-f]\{64\}\).*/\1/p')
-    ok "Signed and verified (v4 signing disabled, no .idsig)"
+    ok "Signed and verified (page-align=${PAGE_ALIGN_FINAL} KB, v4 signing disabled, no .idsig)"
 }
 
 pack_bundle() {
@@ -3415,17 +5130,31 @@ pack_bundle() {
     mkdir -p "$out_dir"
     cp -a "$BUNDLE_DIR/." "$out_dir/"
     cp -f "$signed_base" "$out_dir/$BUNDLE_BASE_REL"
-    local rel split tmp
+    local rel split src_split aligned_split tmp key
     for rel in "${BUNDLE_SPLITS_REL[@]}"; do
         split="$out_dir/$rel"
-        tmp="$apk_work/split_$(printf '%s' "$rel" | tr '/' '_')"
-        info "Signing split: $rel"
+        key=$(printf '%s' "$rel" | tr '/ ' '__')
+        src_split="$split"
+        if [ "${MODIFIED_SPLITS[$rel]:-0}" = "1" ]; then
+            local rebuilt="$apk_work/split_rebuilt/${key}.apk"
+            if [ -f "$rebuilt" ]; then
+                src_split="$rebuilt"
+            fi
+            aligned_split="$apk_work/split_aligned_${key}.apk"
+            zipalign_file "$src_split" "$aligned_split" || die "zipalign failed for modified split $rel"
+            src_split="$aligned_split"
+        fi
+        tmp="$apk_work/split_${key}.signed"
+        info "Signing split${MODIFIED_SPLITS[$rel]:+ (modified)}: $rel"
         if ! FG_KS_PASS="$KS_PASS" FG_KEY_PASS="$KEY_PASS" "$APKSIGNER" sign \
                 --ks "$KS_PATH" --ks-key-alias "$KS_ALIAS" \
                 --ks-pass env:FG_KS_PASS --key-pass env:FG_KEY_PASS \
-                --v4-signing-enabled false --out "$tmp" "$split" > "$apk_work/sign_split.log" 2>&1; then
+                --v4-signing-enabled false --out "$tmp" "$src_split" > "$apk_work/sign_split.log" 2>&1; then
             cat "$apk_work/sign_split.log" >&2
             die "apksigner sign failed for split $rel"
+        fi
+        if [ "${MODIFIED_SPLITS[$rel]:-0}" = "1" ]; then
+            zipalign_check_file "$tmp" > "$apk_work/zipalign_split.log" 2>&1 || die "zipalign check failed on signed split $rel"
         fi
         mv -f "$tmp" "$split"
     done
@@ -3470,6 +5199,8 @@ print_result() {
         done
     elif [ "$INTERACTION" = "connect" ]; then
         printf '  Mode     : normal - connect back to %s:%s, on_load=%s\n' "$CONNECT_HOST" "$CONNECT_PORT" "$ON_LOAD" >&2
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        printf '  Mode     : script-directory (%s%s)\n' "$SCRIPT_DIR_REMOTE" "${ON_CHANGE:+, on_change=$ON_CHANGE}" >&2
     else
         printf '  Mode     : normal - listen on %s:%s, on_load=%s\n' "$BIND_ADDR" "$PORT_FINAL" "$ON_LOAD" >&2
     fi
@@ -3484,7 +5215,7 @@ print_result() {
         printf '  Targets  : %s\n' "${ACTIVE_TARGETS:-launcher}" >&2
     fi
     printf '  ABIs     : %s\n' "${INJECT_ABIS[*]}" >&2
-    printf '  Compress : %s\n' "$COMPRESS_MODE" >&2
+    printf '  Compress : %s | page-align=%s KB\n' "$COMPRESS_MODE" "$PAGE_ALIGN_FINAL" >&2
     printf '  Signer   : %s\n' "${signer:-$KS_ALIAS}" >&2
     if [ -n "$OLD_SIGNER_SHA" ] && [ -n "$NEW_SIGNER_SHA" ]; then
         if [ "$OLD_SIGNER_SHA" = "$NEW_SIGNER_SHA" ]; then
@@ -3526,6 +5257,11 @@ print_result() {
         printf '\nConnect-back mode: the app connects to %s:%s. On this computer run:\n' "$CONNECT_HOST" "$CONNECT_PORT" >&2
         printf '  frida-portal --cluster-endpoint=0.0.0.0:27052 --control-endpoint=0.0.0.0:%s\n' "$CONNECT_PORT" >&2
         printf '  frida -H %s:%s -n Gadget -l your_script.js\n' "$CONNECT_HOST" "$CONNECT_PORT" >&2
+    elif [ "$MODE" = "listen" ] && [ "$INTERACTION" = "script-directory" ]; then
+        printf '\nScript-directory mode: push scripts to %s on the device (live reload: %s):\n' "$SCRIPT_DIR_REMOTE" "${ON_CHANGE:-default}" >&2
+        printf '  adb shell mkdir -p "%s"\n' "$SCRIPT_DIR_REMOTE" >&2
+        printf '  adb push your_script.js "%s/"\n' "$SCRIPT_DIR_REMOTE" >&2
+        printf '  adb logcat | grep -i frida\n' >&2
     else
         printf '\nScript mode: the embedded JS runs automatically at launch (watch it with: adb logcat | grep -i frida).\n' >&2
     fi
@@ -3616,6 +5352,9 @@ device_handoff() {
     [ -n "$ADB_SERIAL" ] && serial_arg=" -s $ADB_SERIAL"
     if [ "$MODE" = "script" ]; then
         printf '\nScript mode: the embedded script runs at launch. Watch it with:\n  adb%s logcat | grep -i frida\n' "$serial_arg" >&2
+    elif [ "$INTERACTION" = "script-directory" ]; then
+        printf '\nScript-directory mode: push scripts to %s:\n  adb%s shell mkdir -p "%s"\n  adb%s push your_script.js "%s/"\n  adb%s logcat | grep -i frida\n' \
+            "$SCRIPT_DIR_REMOTE" "$serial_arg" "$SCRIPT_DIR_REMOTE" "$serial_arg" "$SCRIPT_DIR_REMOTE" "$serial_arg" >&2
     elif [ "$INTERACTION" = "connect" ]; then
         printf '\nConnect-back mode: the app connects to %s:%s. On this computer run:\n' "$CONNECT_HOST" "$CONNECT_PORT" >&2
         printf '  frida-portal --cluster-endpoint=0.0.0.0:27052 --control-endpoint=0.0.0.0:%s\n' "$CONNECT_PORT" >&2
@@ -3632,6 +5371,59 @@ device_handoff() {
                 frida -H "127.0.0.1:$PORT_FINAL" -n Gadget || true
             fi
         fi
+    fi
+}
+
+pull_from_device() {
+    local pkg="$1"
+    [ -n "$ADB_BIN" ] || die "--from-device requires adb in PATH"
+    local adb=("$ADB_BIN")
+    local devs dlist=() clean=() d
+    devs=$("$ADB_BIN" devices 2>/dev/null | awk 'NR>1 && $2=="device" {print $1}' || true)
+    mapfile -t dlist <<< "$devs"
+    for d in "${dlist[@]}"; do [ -n "$d" ] && clean+=("$d"); done
+    dlist=("${clean[@]}")
+    [ ${#dlist[@]} -gt 0 ] || die "--from-device: no adb device in 'device' state"
+    if [ -n "$ADB_SERIAL" ]; then
+        adb+=(-s "$ADB_SERIAL")
+    elif [ ${#dlist[@]} -gt 1 ]; then
+        die "--from-device: multiple devices connected (${dlist[*]}); pass --serial SERIAL"
+    fi
+    info "Querying APK paths for $pkg via adb ..."
+    local -a paths=()
+    local line
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        case "$line" in
+            package:*) paths+=("${line#package:}") ;;
+        esac
+    done < <("${adb[@]}" shell pm path "$pkg" 2>/dev/null || true)
+    [ ${#paths[@]} -gt 0 ] || die "--from-device: package '$pkg' not found on device"
+    local pull_dir="$WORK/pulled_$pkg"
+    mkdir -p "$pull_dir"
+    local p bn idx=0
+    local -a local_apks=()
+    for p in "${paths[@]}"; do
+        idx=$((idx + 1))
+        bn="$(basename "$p")"
+        info "Pulling $p ..."
+        "${adb[@]}" pull "$p" "$pull_dir/$bn" >/dev/null || die "adb pull failed for $p"
+        local_apks+=("$pull_dir/$bn")
+    done
+    if [ ${#local_apks[@]} -eq 1 ]; then
+        APK_LIST+=("${local_apks[0]}")
+        ok "Pulled single APK: ${local_apks[0]}"
+    else
+        local out_apks="$pull_dir/${pkg}.apks"
+        python3 - "$out_apks" "${local_apks[@]}" <<'PY'
+import os, sys, zipfile
+out = sys.argv[1]
+with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
+    for p in sys.argv[2:]:
+        z.write(p, os.path.basename(p))
+PY
+        APK_LIST+=("$out_apks")
+        ok "Pulled ${#local_apks[@]} APKs and packed into $out_apks"
     fi
 }
 
@@ -3658,6 +5450,9 @@ process_apk() {
     BUNDLE_DIR=""
     BUNDLE_BASE_REL=""
     BUNDLE_SPLITS_REL=()
+    BUNDLE_ABI_OWNER=()
+    MODIFIED_SPLITS=()
+    SPLIT_STAGED_FILES=()
     BUNDLE_OUT_DIR=""
     GADGET_FOR_ABI=()
 
@@ -3665,8 +5460,17 @@ process_apk() {
     prepare_bundle "$input"
 
     mapfile -t APK_ABIS < <(detect_abis_for "$SRC_APK")
+    if [ "$BUNDLE_MODE" = 1 ]; then
+        local -a _bundle_abis=()
+        for _a in arm64-v8a armeabi-v7a x86_64 x86; do
+            [ -n "${BUNDLE_ABI_OWNER[$_a]:-}" ] && _bundle_abis+=("$_a")
+        done
+        if [ ${#_bundle_abis[@]} -gt 0 ]; then
+            APK_ABIS=("${_bundle_abis[@]}")
+        fi
+    fi
     if [ ${#APK_ABIS[@]} -eq 0 ]; then
-        warn "APK has no lib/<abi>/ native libraries - defaulting target ABI to arm64-v8a"
+        warn "APK/bundle has no lib/<abi>/ native libraries - defaulting target ABI to arm64-v8a"
         APK_ABIS=(arm64-v8a)
     fi
     info "APK ABIs: ${APK_ABIS[*]}"
@@ -3703,25 +5507,58 @@ process_apk() {
         check_js_syntax "$CUR_COMBINED_JS"
     fi
 
-    decode_and_patch "$APK_WORK" "$patch_targets"
-    inject_libs "$APK_WORK/dec"
-    if [ "$TARGET_IS_ELF" = 1 ]; then
-        apply_elf_patch "$APK_WORK"
+    local used_fast_elf=0
+    if [ "$TARGET_IS_ELF" = 1 ] && [ "$FAST_ELF" = 1 ]; then
+        if [ "$DEBUGGABLE" = 1 ] || [ "$CLEARTEXT" = 1 ] || [ "$USERCERT" = 1 ]; then
+            warn "--fast-elf cannot apply --debuggable/--cleartext/--user-ca - using apktool"
+        elif try_fast_elf_patch "$APK_WORK"; then
+            used_fast_elf=1
+            _stage_split_file "__BASE__" "AndroidManifest.xml" "$APK_WORK/manifest_patched.xml"
+        fi
     fi
-    apply_compression "$APK_WORK/dec"
 
-    info "Rebuilding with apktool ..."
-    if ! "${APKTOOL[@]}" b "$APK_WORK/dec" -o "$APK_WORK/unsigned.apk" > "$APK_WORK/apktool_build.log" 2>&1; then
-        tail -n 40 "$APK_WORK/apktool_build.log" >&2
-        die "apktool build failed"
+    if [ "$used_fast_elf" = 0 ]; then
+        decode_and_patch "$APK_WORK" "$patch_targets"
     fi
-    [ -f "$APK_WORK/unsigned.apk" ] || die "apktool did not produce an APK"
-    ok "Recompiled: $(basename "$APK_WORK/unsigned.apk")"
+    inject_libs "$APK_WORK/dec" "$used_fast_elf"
+    if [ "$TARGET_IS_ELF" = 1 ]; then
+        apply_elf_patch "$APK_WORK" "$used_fast_elf"
+    fi
+
+    if [ "$used_fast_elf" = 1 ]; then
+        info "Rebuilding base APK directly (fast-elf, no apktool) ..."
+        apply_staged_zip_ops "__BASE__" "$SRC_APK" "$APK_WORK/unsigned.apk"
+        ok "Rebuilt: $(basename "$APK_WORK/unsigned.apk")"
+    else
+        apply_compression "$APK_WORK/dec"
+        info "Rebuilding with apktool ..."
+        local -a bld_args=(b "$APK_WORK/dec" -o "$APK_WORK/unsigned.apk")
+        [ "$USE_AAPT2" = 1 ] && bld_args+=(--use-aapt2)
+        if ! "${APKTOOL[@]}" "${bld_args[@]}" > "$APK_WORK/apktool_build.log" 2>&1; then
+            tail -n 40 "$APK_WORK/apktool_build.log" >&2
+            die "apktool build failed"
+        fi
+        [ -f "$APK_WORK/unsigned.apk" ] || die "apktool did not produce an APK"
+        ok "Recompiled: $(basename "$APK_WORK/unsigned.apk")"
+    fi
+
+    # Rewrite any modified split APKs (native libs / ELF patches / stale gadget cleanup)
+    if [ "$BUNDLE_MODE" = 1 ]; then
+        mkdir -p "$APK_WORK/split_rebuilt"
+        local rel key
+        for rel in "${BUNDLE_SPLITS_REL[@]}"; do
+            if [ "${MODIFIED_SPLITS[$rel]:-0}" = "1" ]; then
+                key=$(printf '%s' "$rel" | tr '/ ' '__')
+                info "Rebuilding modified split: $rel"
+                apply_staged_zip_ops "$rel" "$BUNDLE_DIR/$rel" "$APK_WORK/split_rebuilt/${key}.apk"
+            fi
+        done
+    fi
 
     verify_build "$APK_WORK"
 
-    info "Zipaligning ..."
-    "$ZIPALIGN" -p -f 4 "$APK_WORK/unsigned.apk" "$APK_WORK/aligned.apk" || die "zipalign failed"
+    info "Zipaligning (${PAGE_ALIGN_FINAL} KB page alignment) ..."
+    zipalign_file "$APK_WORK/unsigned.apk" "$APK_WORK/aligned.apk" || die "zipalign failed"
     ok "Zipaligned"
 
     compute_output_path "$input"
@@ -3749,8 +5586,18 @@ main_work() {
     printf '%sFrida APK Injector v%s%s\n' "$C_BOLD" "$VERSION" "$C_RESET" >&2
     check_tools
     validate_static_options
-    resolve_apktool
-    check_disk_space
+    if [ "$FAST_ELF" = 1 ] && [ "$DEBUGGABLE" = 0 ] && [ "$CLEARTEXT" = 0 ] && [ "$USERCERT" = 0 ]; then
+        case " ${TARGETS[*]} " in
+            *" elf "*) info "fast-elf requested: skipping apktool download unless fallback is needed" ;;
+            *) resolve_apktool ;;
+        esac
+    else
+        resolve_apktool
+    fi
+
+    if [ -n "$FROM_DEVICE_PKG" ]; then
+        pull_from_device "$FROM_DEVICE_PKG"
+    fi
 
     if [ ${#APK_INPUTS[@]} -gt 0 ]; then
         local f abs
@@ -3760,16 +5607,26 @@ main_work() {
             abs="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
             APK_LIST+=("$abs")
         done
+    fi
+
+    if [ ${#APK_LIST[@]} -gt 0 ]; then
         ok "Input(s): ${APK_LIST[*]}"
     else
         if [ "$ASSUME_YES" = 1 ]; then
-            die "No APK given - use --apk FILE (or run without --yes to choose interactively)"
+            die "No APK given - use --apk FILE or --from-device PKG (or run without --yes to choose interactively)"
         fi
         select_apk
         APK_LIST=("$APK_PATH")
     fi
+    check_disk_space
     if [ ${#APK_LIST[@]} -gt 1 ]; then
         info "Batch mode: ${#APK_LIST[@]} APKs"
+    fi
+
+    # Ensure apktool is resolved if not already (e.g., fast-elf fallback later).
+    # Note: for --fast-elf pure ELF runs without fallback, we defer resolve_apktool until needed.
+    if [ -z "$APKTOOL_JAR" ] && ! { [ "$FAST_ELF" = 1 ] && [[ " ${TARGETS[*]} " == *" elf "* ]]; }; then
+        resolve_apktool
     fi
 
     mapfile -t APK_ABIS < <(detect_abis_for "${APK_LIST[0]}")
@@ -3842,6 +5699,9 @@ main_work() {
     if [ "$INTERACTION" = "connect" ] && [ "$MODE" = "script" ]; then
         warn "Script mode embeds the script in the gadget config; 'connect' interaction applies to listen mode only."
     fi
+    if [ "$INTERACTION" = "script-directory" ] && [ "$MODE" = "script" ]; then
+        warn "Script mode embeds the script in the gadget config; 'script-directory' applies to listen mode only."
+    fi
     if [ "$DO_ADB" = "" ]; then DO_ADB=0; fi
     if [ "$DO_ADB" = 1 ] && [ -z "$ADB_BIN" ]; then
         warn "adb was requested but adb is not in PATH - device handoff will be skipped"
@@ -3883,6 +5743,11 @@ main_work() {
 # ------------------------------------------------------------------ startup
 preload_profile_from_args "$@"
 parse_args "$@"
+
+if [ -n "$DUMP_HELPERS_DIR" ]; then
+    dump_helpers "$DUMP_HELPERS_DIR"
+    exit 0
+fi
 
 if [ "$LOG_ENABLED" = 1 ]; then
     if [ -z "$LOG_FILE" ]; then
